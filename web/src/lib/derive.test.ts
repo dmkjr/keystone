@@ -401,6 +401,28 @@ describe("services", () => {
     })
   })
 
+  it("shows the last Protect Face Recognition setting separately from model readiness", () => {
+    const faces = { enabled: true, ready: true, nativeProtect: true }
+    const reportedAt = Date.UTC(2025, 0, 1, 12)
+    const off = service("faces", {
+      faces,
+      control: { protectAiSettings: { faceRecognition: false }, protectFaceRecognitionUpdatedAtMs: reportedAt },
+    })
+    expect(off.state).toBe("Ready")
+    expect(off.noticeLabel).toBe("Protect last reported Face Recognition off")
+    expect(off.rows).toContainEqual({ label: "Protect setting", value: "Off" })
+    expect(off.rows).toContainEqual({ label: "Last reported", value: new Date(reportedAt).toLocaleString() })
+
+    const on = service("faces", { faces, control: { protectAiSettings: { faceRecognition: true } } })
+    expect(on.rows).toContainEqual({ label: "Protect setting", value: "On" })
+    expect(on.rows.some((row) => row.label === "Last reported")).toBe(false)
+    expect(on.notice).toBeUndefined()
+
+    const unknown = service("faces", { faces })
+    expect(unknown.rows).toContainEqual({ label: "Protect setting", value: "Not reported" })
+    expect(unknown.notice).toBeUndefined()
+  })
+
   it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
     const sttOff: KeystoneStatus = {
       ...status,

@@ -862,6 +862,20 @@ export function deriveServices(
   // Face recognition
   const gallery = obj<NonNullable<NonNullable<KeystoneStatus["faces"]>["gallery"]>>(fc.gallery)
   const rejections = collectFaceRejections(status, feed)
+  const protectFace = ctrl.protectAiSettings?.faceRecognition
+  const protectFaceReportedAt = ctrl.protectFaceRecognitionUpdatedAtMs
+  const faceRows = [
+    { label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` },
+  ]
+  if (fc.nativeProtect) {
+    faceRows.push({
+      label: "Protect setting",
+      value: protectFace === undefined ? "Not reported" : protectFace ? "On" : "Off",
+    })
+    if (protectFaceReportedAt) {
+      faceRows.push({ label: "Last reported", value: new Date(protectFaceReportedAt).toLocaleString() })
+    }
+  }
   const faces: ServiceView = {
     id: "faces",
     title: "Face recognition",
@@ -880,7 +894,13 @@ export function deriveServices(
           ...(fc.detector ? [{ label: [fc.detector, fc.recognizer].filter(Boolean).join(" + "), tone: "neutral" as const }] : []),
         ]
       : [],
-    rows: fc.enabled ? [{ label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` }] : [],
+    rows: fc.enabled ? faceRows : [],
+    ...(fc.enabled && fc.nativeProtect && protectFace === false
+      ? {
+          noticeLabel: "Protect last reported Face Recognition off",
+          notice: "If it is already enabled in Protect, turn Face Recognition off, apply the change, then turn it on and apply again.",
+        }
+      : {}),
     people: fc.enabled
       ? Object.entries(obj<Record<string, number>>(gallery.perPerson)).map(([name, refs]) => ({ name, refs: num(refs) }))
       : undefined,

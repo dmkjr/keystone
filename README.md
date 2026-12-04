@@ -384,6 +384,8 @@ enhance:
 
 Restart Keystone, then enable **Legacy Camera Enhancement → Face Recognition** on G4/G5 cameras (or **Face** smart detection on AI Port cameras). You can name people directly inside Protect's **Faces** tab without creating a photo folder. If you also want household names used inside written event descriptions, add a local photo gallery (see below).
 
+On the Keystone dashboard, **Ready** means the local models loaded. For native Face Recognition, the card also shows the latest setting reported by Protect and when it was received. If Protect shows Face Recognition enabled but Keystone still reports **Off**, turn Face Recognition off in Protect, apply the change, then turn it on and apply again. Check that the card updates to **On** and test a fresh person detection. This refreshes the reported setting without re-adopting the AI Key.
+
 > **Model license notice:** Face recognition downloads pretrained InsightFace weights at runtime (verified by SHA-256). **InsightFace licenses these weights for non-commercial research only.** For other uses, including routine household monitoring, obtain appropriate rights before enabling `faces.enabled: true`. See [InsightFace's licensing terms](https://github.com/deepinsight/insightface#license). Keystone does not bundle or redistribute them.
 >
 > **Biometric & privacy notice:** When `faces.enabled: true`, Keystone computes a temporary face embedding for every clear face detected in person events (not only people in your gallery). You are responsible for complying with applicable local biometric and privacy laws — such as Illinois BIPA or GDPR — especially where cameras cover public or shared spaces.

@@ -340,12 +340,14 @@ def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monke
     assert (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)) in env.calls
 
 
-def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("label_prefix", ["homebrew.mxcl", "sh.brew"])
+def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, monkeypatch, label_prefix):
     # Smart shutdown keeps a booted-out postmaster alive while Protect stays connected (#122).
-    brew_pg = "user/501/homebrew.mxcl.postgresql@18"
+    brew_label = f"{label_prefix}.postgresql@18"
+    brew_pg = f"user/501/{brew_label}"
     env = _install_env(tmp_path, monkeypatch, loaded={brew_pg}, running=True)
     env.bootout_code = macos_cli.BOOTOUT_IN_PROGRESS
-    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
+    brew_agent = env.agents / f"{brew_label}.plist"
     brew_agent.write_text("<plist>brew-postgres</plist>")
 
     macos_cli._install(env.args, env.prefix)
@@ -365,10 +367,12 @@ def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, mon
     assert plistlib.loads(daemon_plist.read_bytes())["EnvironmentVariables"]["LC_ALL"] == "en_US.UTF-8"
 
 
-def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch):
-    env = _install_env(tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.postgresql@18"}, running=True)
+@pytest.mark.parametrize("label_prefix", ["homebrew.mxcl", "sh.brew"])
+def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch, label_prefix):
+    brew_label = f"{label_prefix}.postgresql@18"
+    env = _install_env(tmp_path, monkeypatch, loaded={f"gui/501/{brew_label}"}, running=True)
     env.stoppable = False
-    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
+    brew_agent = env.agents / f"{brew_label}.plist"
     brew_agent.write_text("<plist>brew-postgres</plist>")
     with pytest.raises(RuntimeError, match="Could not stop the running postgresql@18"):
         macos_cli._install(env.args, env.prefix)

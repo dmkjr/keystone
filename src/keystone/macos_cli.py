@@ -240,6 +240,10 @@ def _stop_cluster(cluster: Cluster, owner: pwd.struct_passwd) -> None:
         raise RuntimeError(f"Could not stop the running {cluster.formula} server in {cluster.data}.")
 
 
+def _brew_agent_labels(formula: str) -> tuple[str, str]:
+    return f"sh.brew.{formula}", f"homebrew.mxcl.{formula}"
+
+
 def _stop_brew_agents(
     owner: pwd.struct_passwd, formulas: list[str]
 ) -> tuple[list[tuple[str, Path]], list[Path]]:
@@ -247,12 +251,13 @@ def _stop_brew_agents(
     stopped: list[tuple[str, Path]] = []
     agent_plists: list[Path] = []
     for formula in formulas:
-        label = f"homebrew.mxcl.{formula}"
-        plist = Path(owner.pw_dir) / "Library/LaunchAgents" / f"{label}.plist"
-        agent_plists.append(plist)
-        for domain in ("gui", "user"):
-            if _bootout(f"{domain}/{owner.pw_uid}/{label}") and plist.is_file():
-                stopped.append((f"{domain}/{owner.pw_uid}", plist))
+        for label in _brew_agent_labels(formula):
+            plist = Path(owner.pw_dir) / "Library/LaunchAgents" / f"{label}.plist"
+            if plist.is_file():
+                agent_plists.append(plist)
+            for domain in ("gui", "user"):
+                if _bootout(f"{domain}/{owner.pw_uid}/{label}") and plist.is_file():
+                    stopped.append((f"{domain}/{owner.pw_uid}", plist))
     return stopped, agent_plists
 
 
@@ -280,8 +285,14 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
         if not shutil.which(plist["ProgramArguments"][0]):
             raise RuntimeError(f"Missing executable {plist['ProgramArguments'][0]}")
     # Rollback restarts the cluster only through the launchd jobs it restores.
-    brew_label = f"homebrew.mxcl.{cluster.formula}"
-    postgres_jobs = (f"system/{LABEL}.postgres", f"gui/{uid}/{brew_label}", f"user/{uid}/{brew_label}")
+    postgres_jobs = [
+        f"system/{LABEL}.postgres",
+        *(
+            f"{domain}/{uid}/{label}"
+            for label in _brew_agent_labels(cluster.formula)
+            for domain in ("gui", "user")
+        ),
+    ]
     if _cluster_ctl(cluster, owner, "status").returncode == 0 and not any(map(_is_loaded, postgres_jobs)):
         raise RuntimeError(
             f"{cluster.formula} is running outside launchd. Stop it with "

@@ -862,14 +862,15 @@ export function deriveServices(
   // Face recognition
   const gallery = obj<NonNullable<NonNullable<KeystoneStatus["faces"]>["gallery"]>>(fc.gallery)
   const rejections = collectFaceRejections(status, feed)
+  const showAiKeyFaceSetting = ctrlEnabled && fc.nativeProtect === true
   const protectFace = ctrl.protectAiSettings?.faceRecognition
   const protectFaceReportedAt = ctrl.protectFaceRecognitionUpdatedAtMs
   const faceRows = [
     { label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` },
   ]
-  if (fc.nativeProtect) {
+  if (showAiKeyFaceSetting) {
     faceRows.push({
-      label: "Protect setting",
+      label: "AI Key setting in Protect",
       value: protectFace === undefined ? "Not reported" : protectFace ? "On" : "Off",
     })
     if (protectFaceReportedAt) {
@@ -895,10 +896,10 @@ export function deriveServices(
         ]
       : [],
     rows: fc.enabled ? faceRows : [],
-    ...(fc.enabled && fc.nativeProtect && protectFace === false
+    ...(fc.enabled && showAiKeyFaceSetting && protectFace === false
       ? {
-          noticeLabel: "Protect last reported Face Recognition off",
-          notice: "If it is already enabled in Protect, turn Face Recognition off, apply the change, then turn it on and apply again.",
+          noticeLabel: "Protect last reported AI Key Face Recognition off",
+          notice: "If AI Key Face Recognition is already enabled in Protect, turn Face Recognition off, apply the change, then turn it on and apply again.",
         }
       : {}),
     people: fc.enabled

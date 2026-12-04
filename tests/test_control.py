@@ -921,6 +921,8 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
         },
     )
 
+    old_generation = ctrl._adoption_generation
+    old_epoch = ctrl._state_epoch
     resp = await ctrl._http_adopt(readopt_req)
     assert resp.status == 200
     assert ctrl.protect_ai_settings == {}
@@ -931,6 +933,18 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     await ctrl._handle_response({"id": "ts-readopt", "errorCode": 0}, {})
     assert store.adopted is True
     assert ctrl.protect_ai_settings == {}
+    assert ctrl._state_epoch == old_epoch  # Re-adoption invalidates the generation, not the epoch.
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableFaceRecognize": True},
+            old_epoch,
+            old_generation,
+        )
+    assert exc.value.code == 409
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
+    assert "protectFaceRecognitionUpdatedAtMs" not in DeviceStateStore(cfg.state_dir).state
     await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
     assert ctrl.protect_ai_settings == {}
 

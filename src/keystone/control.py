@@ -931,6 +931,8 @@ class ControlService:
             enable_face = body.get("enableFaceRecognize")
             async with self._lock:
                 self._ensure_current(epoch)
+                if generation != self._adoption_generation:
+                    raise CommandError(409, "Connection superseded; settings update ignored")
                 existing = self.store.state.get(action)
                 merged = dict(existing) if isinstance(existing, dict) else {}
                 previous_face = merged.get("enableFaceRecognize")

@@ -17,6 +17,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 import yaml
 
@@ -244,11 +245,25 @@ def _brew_agent_labels(formula: str) -> tuple[str, str]:
     return f"sh.brew.{formula}", f"homebrew.mxcl.{formula}"
 
 
-def _stop_brew_agents(
+def _usable_restore_plist(data: bytes | None, label: str) -> bool:
+    if data is None:
+        return False
+    try:
+        plist = plistlib.loads(data)
+    except (plistlib.InvalidFileException, ExpatError, ValueError):
+        return False
+    if not isinstance(plist, dict) or plist.get("Label") != label:
+        return False
+    args = plist.get("ProgramArguments")
+    program = plist.get("Program") or (args[0] if isinstance(args, list) and args else None)
+    return isinstance(program, str) and bool(shutil.which(program))
+
+
+def _plan_brew_agents(
     owner: pwd.struct_passwd, formulas: list[str]
 ) -> tuple[list[tuple[str, Path]], list[Path]]:
-    """Stop Homebrew LaunchAgents without deleting their plists yet so rollback can restore them."""
-    stopped: list[tuple[str, Path]] = []
+    """Find loaded Homebrew jobs and check that each can be restored before unloading any."""
+    loaded_agents: list[tuple[str, Path]] = []
     agent_plists: list[Path] = []
     for formula in formulas:
         for label in _brew_agent_labels(formula):
@@ -256,9 +271,21 @@ def _stop_brew_agents(
             if plist.is_file():
                 agent_plists.append(plist)
             for domain in ("gui", "user"):
-                if _bootout(f"{domain}/{owner.pw_uid}/{label}") and plist.is_file():
-                    stopped.append((f"{domain}/{owner.pw_uid}", plist))
-    return stopped, agent_plists
+                domain_target = f"{domain}/{owner.pw_uid}"
+                target = f"{domain_target}/{label}"
+                if not _is_loaded(target):
+                    continue
+                try:
+                    data = plist.read_bytes()
+                except OSError:
+                    data = None
+                if not _usable_restore_plist(data, label):
+                    raise RuntimeError(
+                        f"Cannot restore loaded Homebrew job {target} from {plist}. "
+                        f"Run brew services stop {formula} as {owner.pw_name}, then rerun install-daemons."
+                    )
+                loaded_agents.append((domain_target, plist))
+    return loaded_agents, agent_plists
 
 
 def _install(args: argparse.Namespace, prefix: Path) -> None:
@@ -298,9 +325,6 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
             f"{cluster.formula} is running outside launchd. Stop it with "
             f"{cluster.bin / 'pg_ctl'} -D {cluster.data} stop, then rerun install-daemons."
         )
-    log_dir = prefix / "var/log/keystone"
-    run("/bin/mkdir", "-p", log_dir, user=uid, group=owner.pw_gid, extra_groups=[])
-
     formulas = ["keystone", cluster.formula]
     if args.with_ollama:
         formulas.append("ollama")
@@ -309,22 +333,39 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     for label in LABELS:
         target = DAEMONS / f"{label}.plist"
         old_bytes = target.read_bytes() if target.is_file() else None
-        previous_daemons[label] = (old_bytes, _is_loaded(f"system/{label}"))
+        was_loaded = _is_loaded(f"system/{label}")
+        if was_loaded and not _usable_restore_plist(old_bytes, label):
+            raise RuntimeError(
+                f"Cannot restore loaded system job system/{label} from {target}. "
+                "Stop it manually, then rerun install-daemons."
+            )
+        previous_daemons[label] = (old_bytes, was_loaded)
+
+    brew_agents, agent_plists = _plan_brew_agents(owner, formulas)
+    log_dir = prefix / "var/log/keystone"
+    run("/bin/mkdir", "-p", log_dir, user=uid, group=owner.pw_gid, extra_groups=[])
 
     stopped_agents: list[tuple[str, Path]] = []
-    agent_plists: list[Path] = []
+    stopped_daemons: list[str] = []
+    written_daemons: list[str] = []
     loaded: list[str] = []
     try:
-        stopped_agents, agent_plists = _stop_brew_agents(owner, formulas)
-        stopping = [f"{domain}/{plist.stem}" for domain, plist in stopped_agents]
+        stopping: list[str] = []
+        for domain, plist in brew_agents:
+            target = f"{domain}/{plist.stem}"
+            if _bootout(target):
+                stopped_agents.append((domain, plist))
+                stopping.append(target)
         for label in LABELS:
             if previous_daemons[label][1] and _bootout(f"system/{label}"):
+                stopped_daemons.append(label)
                 stopping.append(f"system/{label}")
         _stop_cluster(cluster, owner)
         _wait_unloaded(stopping)
         for label, plist in plists.items():
             target = DAEMONS / f"{label}.plist"
             write_file(target, plistlib.dumps(plist), 0o644)
+            written_daemons.append(label)
             os.chown(target, 0, 0)  # root:wheel
             run(LAUNCHCTL, "enable", f"system/{label}")
             run(LAUNCHCTL, "bootstrap", "system", target)
@@ -332,16 +373,17 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     except (OSError, RuntimeError, subprocess.SubprocessError):
         for label in reversed(loaded):
             run(LAUNCHCTL, "bootout", f"system/{label}", check=False)
-        for label, (old_bytes, was_loaded) in previous_daemons.items():
+        for label in written_daemons:
+            old_bytes, _ = previous_daemons[label]
             target = DAEMONS / f"{label}.plist"
             if old_bytes is None:
                 target.unlink(missing_ok=True)
             else:
                 write_file(target, old_bytes, 0o644)
                 os.chown(target, 0, 0)
-                if was_loaded:
-                    run(LAUNCHCTL, "enable", f"system/{label}", check=False)
-                    run(LAUNCHCTL, "bootstrap", "system", target, check=False)
+        for label in stopped_daemons:
+            run(LAUNCHCTL, "enable", f"system/{label}", check=False)
+            run(LAUNCHCTL, "bootstrap", "system", DAEMONS / f"{label}.plist", check=False)
         for domain_target, agent_plist in stopped_agents:
             run(LAUNCHCTL, "bootstrap", domain_target, agent_plist, check=False)
         raise

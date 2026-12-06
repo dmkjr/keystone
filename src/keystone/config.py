@@ -1063,7 +1063,9 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
 
 
 def sites_overlay_path(state_dir: Path) -> Path:
-    return Path(state_dir) / "sites.json"
+    # expanduser matters: load_config applies the overlay BEFORE resolve_defaults()
+    # expands state_dir, so a literal "~/..." must still find the real file.
+    return Path(state_dir).expanduser() / "sites.json"
 
 
 def read_sites_overlay(state_dir: Path) -> dict[str, Any]:

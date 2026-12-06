@@ -32,7 +32,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import Config, normalize_camera_id
+from .config import Config, normalize_camera_id, normalize_console_host
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -71,7 +71,7 @@ from .text_utils import (
     redact_names,
     tokenize_words,
 )
-from .tls import PinnedTCPConnector
+from .tls import PinnedTCPConnector, load_or_pin_fingerprint
 from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
     EMPTY_SCENE_PHRASES,
@@ -1528,6 +1528,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
+        self._site_sessions: dict[str, aiohttp.ClientSession] = {}
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
@@ -2962,12 +2963,56 @@ class WorkerService:
                 asyncio.create_task(self._worker_loop(), name=f"keystone-worker-{idx}")
             )
 
+    async def _session_for(self, site_id: str | None) -> aiohttp.ClientSession:
+        """Return the HTTP session pinned to the console that owns this job.
+
+        Each joined site console presents its OWN certificate, so a session pinned
+        to the primary's fingerprint would fail closed on every site media fetch.
+        One session per site, keyed by that site's fingerprint, selected by _JOB_SITE.
+        """
+        if site_id is None:
+            if self._session is None:
+                raise RuntimeError("worker session not started")
+            return self._session
+        cached = self._site_sessions.get(site_id)
+        if cached is not None and not cached.closed:
+            return cached
+        site = self.config.sites.get(site_id)
+        if site is None:
+            raise ValueError(f"Refusing media fetch for unknown site: {site_id!r}")
+        host = site.controller_host or self.config.controller.host
+        fingerprint = site.api_fingerprint
+        if not fingerprint:
+            # No configured pin: trust-on-first-use the site's media certificate,
+            # exactly as the camera-name poller does for that site.
+            fingerprint, _ = await asyncio.to_thread(
+                load_or_pin_fingerprint,
+                self.config.state_dir,
+                "media",
+                normalize_console_host(host),
+                self.config.controller.media_port,
+                auto_pin=True,
+            )
+        session = aiohttp.ClientSession(
+            connector=PinnedTCPConnector(
+                ssl_context=self.client_ssl_context,
+                expected_fingerprint=fingerprint,
+            ),
+            timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
+        )
+        self._site_sessions[site_id] = session
+        return session
+
     async def stop(self) -> None:
         for task in self._tasks:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        for session in list(self._site_sessions.values()):
+            if not session.closed:
+                await session.close()
+        self._site_sessions.clear()
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -3299,7 +3344,7 @@ class WorkerService:
         return clip
 
     async def _fetch_media(self, url: str) -> tuple[bytes, Mapping[str, str]]:
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         path = urlsplit(url).path
         is_video_export = path == _VIDEO_EXPORT_PATH
         delays = self._export_retry_delays if is_video_export else (0.0,)
@@ -3308,7 +3353,7 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                async with self._session.get(
+                async with session.get(
                     url, headers=self._controller_headers(), allow_redirects=False
                 ) as resp:
                     if resp.status == 200:
@@ -3506,7 +3551,7 @@ class WorkerService:
         extra_json_parts: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """POST the multipart ``ram`` JSON (+ optional JSON parts such as ``face``) and JPEGs."""
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         ram_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         extra_bytes = [
             (name, json.dumps(part, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
@@ -3534,7 +3579,7 @@ class WorkerService:
             for name, img_bytes in images or []:
                 form.add_field(name, img_bytes, filename=f"{name}.jpg", content_type="image/jpeg")
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=self._controller_headers(), data=form, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:
@@ -3590,7 +3635,7 @@ class WorkerService:
         return True
 
     async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         headers = {
             **self._controller_headers(),
             "Content-Type": "application/json",
@@ -3602,7 +3647,7 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=headers, data=body, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:
@@ -3635,7 +3680,7 @@ class WorkerService:
         self, url: str, *, camera: str, obj_id: str, jpeg: bytes
     ) -> None:
         """POST multipart {camera, type, smartDetectObject, file} to Protect's enhanced route."""
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         retry_delays = (0.0, 1.0, 3.0)
         last_err: Exception | None = None
         for attempt, delay in enumerate(retry_delays, start=1):
@@ -3650,7 +3695,7 @@ class WorkerService:
             form.add_field("smartDetectObject", obj_id, content_type="text/plain")
             form.add_field("file", jpeg, filename="enhanced.jpg", content_type="image/jpeg")
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=self._controller_headers(), data=form, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:

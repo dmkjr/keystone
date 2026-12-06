@@ -373,6 +373,12 @@ def create_status_app(
                 "trusted_peers": list(site.trusted_peers),
             }
             merged[site.id] = entry | (merged.get(site.id) or {})
+        # Per-site integration keys are credentials: they are never returned to a
+        # browser, not even to an authorized reader (the overlay stores them for
+        # the poller, the API does not echo them back).
+        for entry in merged.values():
+            entry.pop("api_key", None)
+            entry.pop("api_fingerprint", None)
         if not full:
             # Console topology (hosts, IPs, adoption CIDRs) only for authorized
             # readers — LAN exposure must not leak the adoption guard.
@@ -381,7 +387,10 @@ def create_status_app(
         return [merged[k] for k in sorted(merged)]
 
     async def api_sites(request: web.Request) -> web.Response:
-        full = await _sites_token_ok(request)
+        # The full view carries console hosts, IPs and adoption CIDRs, so it is
+        # gated exactly like a write: loopback/TLS AND the admin token. Otherwise
+        # the topology would cross the network in clear text on a plain read.
+        full = _sites_write_allowed_from(request) and await _sites_token_ok(request)
         return web.json_response(
             {"sites": _sites_snapshot(full=full)},
             headers={"Cache-Control": "no-store"},
@@ -418,12 +427,17 @@ def create_status_app(
         return ok
 
     def _sites_write_allowed_from(request: web.Request) -> bool:
-        """PUT /api/sites must come from loopback or over TLS.
+        """Site topology reads/writes require loopback or TLS.
 
-        The admin token otherwise crosses the network in clear text.
+        A same-host plain-HTTP reverse proxy appears as 127.0.0.1, so a request
+        carrying X-Forwarded-For/Forwarded is treated as remote unless it arrived
+        over TLS: run the proxy on HTTPS, or bind Keystone to loopback and reach it
+        through an SSH tunnel instead of a proxy.
         """
         if request.secure:
             return True
+        if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+            return False
         peer = normalize_ip(request.remote or "")
         return peer in {"127.0.0.1", "::1"}
 
@@ -451,6 +465,15 @@ def create_status_app(
         for site_id, entry in sites_raw.items():
             if not isinstance(entry, dict):
                 raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
+            # Credentials are never accepted from the browser: a per-site API key
+            # belongs in config.yaml, and accepting it here would both store it in
+            # the overlay and echo it back through the site list.
+            for secret in ("api_key", "api_fingerprint"):
+                if secret in entry:
+                    raise web.HTTPBadRequest(
+                        text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
+                        "configure it in config.yaml"
+                    )
             merged[str(site_id)] = entry
         candidate = Config()
         _merge_dict(candidate, {"sites": merged})

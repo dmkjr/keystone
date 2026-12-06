@@ -292,10 +292,18 @@ def _route_handler(app, method: str, path: str):
     raise AssertionError(f"{method} {path} not registered")
 
 
-def _sites_req(method: str, path: str, *, remote: str = "127.0.0.1", token: str | None = None):
+def _sites_req(
+    method: str,
+    path: str,
+    *,
+    remote: str = "127.0.0.1",
+    token: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+):
     headers = {"Content-Type": "application/json"}
     if token is not None:
         headers["x-token"] = token
+    headers.update(extra_headers or {})
     req = make_mocked_request(
         method,
         path,
@@ -380,3 +388,173 @@ async def test_non_ascii_token_on_put_is_401():
 
     with pytest.raises(web.HTTPUnauthorized):
         await handler(_sites_req("PUT", "/api/sites", token="tökén"))
+
+
+# ============================================================ round 7 (5 findings)
+
+
+def _sites_cfg(tmp_path, **site_kwargs):
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.5.1", **site_kwargs)}
+    return cfg
+
+
+# --- 1. the FULL GET view is gated like a write (loopback/TLS + token)
+
+
+async def test_full_site_view_requires_loopback_and_token(tmp_path):
+    cfg = _sites_cfg(tmp_path, controller_ips=["10.0.5.1"], trusted_peers=["172.16.0.0/20"])
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "GET", "/api/sites")
+
+    # Valid token but from a remote peer over plain HTTP: redacted view only.
+    remote_resp = await handler(
+        _sites_req("GET", "/api/sites", remote="10.1.1.5", token="ADMIN-TOKEN")
+    )
+    assert remote_resp.status == 200
+    body = remote_resp.text or ""
+    assert "controller_ips" not in body and "trusted_peers" not in body
+
+    # Loopback + token: the full topology is allowed.
+    local_resp = await handler(_sites_req("GET", "/api/sites", token="ADMIN-TOKEN"))
+    local_body = local_resp.text or ""
+    assert "controller_ips" in local_body and "10.0.5.1" in local_body
+
+
+async def test_full_site_view_requires_the_token(tmp_path):
+    cfg = _sites_cfg(tmp_path, controller_ips=["10.0.5.1"])
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "GET", "/api/sites")
+
+    resp = await handler(_sites_req("GET", "/api/sites"))  # loopback, no token
+    assert "controller_ips" not in (resp.text or "")
+
+
+# --- 2. a proxied request is never treated as loopback
+
+
+async def test_forwarded_header_is_not_loopback(tmp_path):
+    cfg = _sites_cfg(tmp_path, controller_ips=["10.0.5.1"])
+    app = _sites_app(cfg)
+    get_handler = _route_handler(app, "GET", "/api/sites")
+    put_handler = _route_handler(app, "PUT", "/api/sites")
+
+    proxied = {"X-Forwarded-For": "203.0.113.9"}
+    # Same-host plain-HTTP proxy shows up as 127.0.0.1: must not count as loopback.
+    resp = await get_handler(
+        _sites_req("GET", "/api/sites", token="ADMIN-TOKEN", extra_headers=proxied)
+    )
+    assert "controller_ips" not in (resp.text or "")
+
+    with pytest.raises(web.HTTPForbidden):
+        await put_handler(
+            _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN", extra_headers=proxied)
+        )
+
+    # RFC 7239 Forwarded header is treated the same way.
+    with pytest.raises(web.HTTPForbidden):
+        await put_handler(
+            _sites_req(
+                "PUT",
+                "/api/sites",
+                token="ADMIN-TOKEN",
+                extra_headers={"Forwarded": "for=203.0.113.9"},
+            )
+        )
+
+
+# --- 3. credentials are neither accepted on PUT nor echoed on GET
+
+
+async def test_put_rejects_per_site_credentials(tmp_path):
+    cfg = _sites_cfg(tmp_path)
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"api_key": "SECRET", "controller_host": "10.0.5.1"}}}
+    )
+    with pytest.raises(web.HTTPBadRequest):
+        await handler(req)
+
+
+async def test_site_snapshot_never_echoes_credentials(tmp_path):
+    from keystone.config import write_sites_overlay
+
+    cfg = _sites_cfg(tmp_path, api_key="SITE-KEY", api_fingerprint="ab" * 32)
+    write_sites_overlay(cfg.state_dir, {"acme": {"api_key": "SITE-KEY"}})
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "GET", "/api/sites")
+    resp = await handler(_sites_req("GET", "/api/sites", token="ADMIN-TOKEN"))
+    body = resp.text or ""
+    assert "SITE-KEY" not in body
+    assert "api_key" not in body and "api_fingerprint" not in body
+
+
+# --- 4. the overlay is read even when state_dir is written as ~/...
+
+
+def test_overlay_read_with_unexpanded_state_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state = tmp_path / "ksstate"
+    state.mkdir()
+    write_sites_overlay(state, {"acme": {"enabled": False}})
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "controller": {"host": "192.0.2.10"},
+                "state_dir": "~/ksstate",  # literal tilde, expanded only later
+                "sites": {"acme": {"controller_host": "10.0.5.1"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(config_path, use_env=False)
+    assert cfg.sites["acme"].enabled is False, "overlay must be read before ~ is expanded"
+
+
+# --- 5. each site fetches media through a session pinned to ITS certificate
+
+
+async def test_worker_uses_a_pinned_session_per_site(tmp_path):
+    import ssl as ssl_mod
+
+    from keystone import worker as worker_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "192.0.2.10"
+    cfg.controller.media_port = 7444
+    cfg.sites = {
+        "acme": SiteConfig(id="acme", controller_host="10.0.5.1", api_fingerprint="aa" * 32),
+        "beta": SiteConfig(id="beta", controller_host="10.0.6.1", api_fingerprint="bb" * 32),
+    }
+
+    stub = object.__new__(worker_mod.WorkerService)
+    stub.config = cfg
+    stub.client_ssl_context = ssl_mod.create_default_context()
+    stub.media_fingerprint = "cc" * 32
+    stub._site_sessions = {}
+    primary = worker_mod.aiohttp.ClientSession()
+    stub._session = primary
+
+    try:
+        acme = await stub._session_for("acme")
+        beta = await stub._session_for("beta")
+        assert acme is not beta, "each site needs its own pinned connector"
+        assert acme is not primary
+        assert await stub._session_for("acme") is acme, "sessions are cached per site"
+        assert await stub._session_for(None) is primary
+
+        with pytest.raises(ValueError):
+            await stub._session_for("ghost")
+    finally:
+        for session in list(stub._site_sessions.values()):
+            await session.close()
+        await primary.close()

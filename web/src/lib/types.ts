@@ -272,6 +272,7 @@ export interface KeystoneStatus {
   advertiseIp?: string
   controllerHost?: string
   sites?: Site[]
+  sitesWritable?: boolean
   cameras?: Record<string, string | { name?: string }>
   acceleration?: AccelerationStatus
   control?: ControlStatus

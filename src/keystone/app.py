@@ -171,6 +171,7 @@ class KeystoneRuntime:
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
+            "sitesWritable": bool(self.config.controller.api_key),
             "sites": [
                 {
                     "id": site.id,

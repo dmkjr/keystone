@@ -36,6 +36,7 @@ export interface KeystoneData {
   live: boolean
   setLive: (live: boolean) => void
   refresh: () => void
+  toggleSite: (id: string, enabled: boolean) => Promise<boolean>
 }
 
 function readSeed(): InitialPayload {
@@ -245,6 +246,28 @@ export function useKeystoneData(): KeystoneData {
   else if (!everLoaded) connection = "connecting"
   else connection = "live"
 
+  const toggleSite = useCallback(
+    (id: string, enabled: boolean): Promise<boolean> => {
+      const current = status.sites ?? []
+      const sites: Record<string, Record<string, unknown>> = {}
+      for (const s of current) {
+        const key = String(s.id)
+        sites[key] = { ...s, id: key, enabled }
+      }
+      const entry = sites[id]
+      if (!entry) return Promise.resolve(false)
+      return fetch("api/sites", {
+        method: "PUT",
+        cache: "no-store",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sites }),
+      })
+        .then((res) => res.ok)
+        .catch(() => false)
+    },
+    [status],
+  )
+
   return {
     status,
     events,
@@ -257,5 +280,6 @@ export function useKeystoneData(): KeystoneData {
     live,
     setLive,
     refresh: poll,
+    toggleSite,
   }
 }

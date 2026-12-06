@@ -1028,3 +1028,84 @@ def test_pin_slug_ipv6_cannot_collide_with_hostname(tmp_path):
     assert pem_a != pem_b
     assert load_or_pin_fingerprint(tmp_path, "media", "fd00::10", 7444)[0] == "aa" * 32
     assert load_or_pin_fingerprint(tmp_path, "media", "fd00__10", 7444)[0] == "bb" * 32
+
+
+# ============================================================ round 11 (1 finding)
+
+
+# --- trusted_peers is the adoption allowlist: pin it to config.yaml too
+
+
+def test_stale_overlay_cannot_widen_trusted_peers_of_credentialed_site(tmp_path):
+    from keystone.config import merge_site_mappings, sanitize_sites_overlay
+
+    base = {
+        "acme": {
+            "controller_host": "10.0.5.1",
+            "trusted_peers": ["172.16.0.0/20"],
+            "api_key": "FILE-KEY",
+        }
+    }
+    # An older whole-map client could leave a widened allowlist behind.
+    stale = {"acme": {"trusted_peers": ["0.0.0.0/0"], "enabled": False}}
+
+    merged = merge_site_mappings(base, stale)
+    assert merged["acme"]["trusted_peers"] == ["172.16.0.0/20"], (
+        "the adoption allowlist must come from config.yaml"
+    )
+    assert merged["acme"]["enabled"] is False, "the toggle still applies"
+
+    cleaned = sanitize_sites_overlay(base, stale)
+    assert "trusted_peers" not in cleaned["acme"]
+    assert cleaned["acme"]["enabled"] is False
+
+
+async def test_put_cannot_widen_trusted_peers_of_credentialed_site(tmp_path):
+    from keystone.config import write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites_file_mapping = {
+        "acme": {
+            "controller_host": "10.0.5.1",
+            "trusted_peers": ["172.16.0.0/20"],
+            "api_key": "FILE-KEY",
+        }
+    }
+    cfg.sites = {
+        "acme": SiteConfig(
+            id="acme", controller_host="10.0.5.1", trusted_peers=["172.16.0.0/20"]
+        )
+    }
+    write_sites_overlay(cfg.state_dir, {})
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"trusted_peers": ["0.0.0.0/0"]}}}
+    )
+    with pytest.raises(web.HTTPBadRequest) as err:
+        await handler(req)
+    assert "trusted_peers" in str(err.value.text)
+
+
+async def test_dashboard_only_site_can_still_set_trusted_peers(tmp_path):
+    """A site with no config.yaml credentials keeps dashboard-managed peers."""
+    from keystone.config import write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites_file_mapping = {}
+    cfg.sites = {"beta": SiteConfig(id="beta", controller_host="10.0.6.1")}
+    write_sites_overlay(cfg.state_dir, {"beta": {"controller_host": "10.0.6.1"}})
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"beta": {"trusted_peers": ["172.16.0.0/20"]}}}
+    )
+    assert (await handler(req)).status == 200

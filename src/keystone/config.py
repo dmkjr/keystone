@@ -1130,8 +1130,10 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
 
 _CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint")
 # Console-addressing fields an overlay must not change for a site whose
-# credentials come from config.yaml: the key would follow the new host.
-_ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases")
+# credentials come from config.yaml: the key would follow the new host, and
+# trusted_peers is the adoption allowlist itself — widening it decides who may
+# adopt the site, so it stays pinned to the file too.
+_ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases", "trusted_peers")
 
 
 def merge_site_mappings(

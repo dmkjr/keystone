@@ -493,7 +493,7 @@ def create_status_app(
                 or file_entry.get("api_fingerprint")
                 or file_entry.get("media_fingerprint")
             ):
-                for field in ("controller_host", "controller_ips", "aliases"):
+                for field in ("controller_host", "controller_ips", "aliases", "trusted_peers"):
                     if field in entry and entry[field] != file_entry.get(field):
                         raise web.HTTPBadRequest(
                             text=f"sites.{site_id}.{field} cannot be changed from the dashboard "

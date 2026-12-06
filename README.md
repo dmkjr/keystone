@@ -461,6 +461,26 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 </details>
 
+## Joining remote Protect sites (multi-site routing)
+
+One Keystone can serve several Protect sites: each remote console adopts it over a tunnel lane, and per-site `sites.*` config routes control, search and media to the right console.
+
+```yaml
+sites:
+  acme:
+    controller_host: acme-tunnel.example.com   # the site's console as reachable from Keystone
+    controller_ips: []                     # optional pre-known console IPs (real routable IPs only)
+    trusted_peers: ["10.8.0.0/24"]         # the site's adoption source range (e.g. VPN egress)
+    aliases: ["acme-console"]              # extra hostnames the console reports in hosts[]
+    mask_prefix: "Acme"                   # prefixes that site's camera names so sites never collide
+    attach_mac: ""                         # optional AI Key MAC for `keystone announce --site acme`
+```
+
+- **Getting discovered:** Protect finds an AI Key/Port by multicast discovery, which never crosses NAT. For each site, either run `keystone announce --site <id>` once after adoption, or run Keystone so its listeners are reachable through the site's tunnel (NetBird, Tailscale, S2S VPN, or a manual port-forward).
+- **Adoption:** the remote console adopts as normal (Key TCP 8080 / Port TCP 443 through the tunnel); Keystone keeps per-site adoption state alongside the primary site's.
+- **Per-site masking:** `mask_prefix` namespaces the joined site's camera labels, so two sites' cameras never collide in Find Anything results.
+- **Dashboard:** the **Sites** card lists joined sites with their mask and enable/disable control. Toggling from the dashboard requires `controller.api_key` (the card shows writes as unavailable until it's set), and edits persist in `state_dir/sites.json` (mode 0600).
+
 ## Hardware & sizing
 
 ### What computer do I need?

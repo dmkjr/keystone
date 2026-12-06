@@ -971,8 +971,10 @@ def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
         else:
             site = SiteConfig(id=key)
             for name, value in entry.items():
-                if not hasattr(site, name) or value is None:
+                if not hasattr(site, name):
                     raise ValueError(f"sites.{key}: unknown key {name!r}")
+                if value is None:
+                    continue  # blank YAML value keeps the field's default
                 if isinstance(getattr(site, name), list):
                     setattr(site, name, [str(v) for v in value] if isinstance(value, list) else [str(value)])
                 elif name == "enabled":
@@ -1051,8 +1053,19 @@ def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
     path = sites_overlay_path(Path(state_dir))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"sites": sites}, indent=2, sort_keys=True), encoding="utf-8")
+    payload = json.dumps({"sites": sites}, indent=2, sort_keys=True).encode("utf-8")
+    # 0o600 like DeviceStateStore._save_state: sites.json carries console
+    # IPs, adoption CIDRs and MACs that must not be world-readable.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
     tmp.replace(path)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
 
 
 def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:

@@ -114,9 +114,18 @@ class KeystoneRuntime:
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
 
+    def _mask_for_camera(self, camera: dict) -> str:
+        poll_host = camera.get("_poll_host", "")
+        if not poll_host:
+            return ""
+        for site in self.config.sites.values():
+            if site.enabled and site.mask_prefix and poll_host in (site.controller_host, *site.aliases):
+                return site.mask_prefix
+        return ""
+
     def _update_camera_names(self, cameras: Any) -> None:
         self._protect_camera_names, self._protect_camera_display_names = (
-            parse_protect_camera_names(cameras, self.config.cameras)
+            parse_protect_camera_names(cameras, self.config.cameras, self._mask_for_camera)
         )
 
     def _lookup_protect_camera_name(self, camera_id: str) -> str:
@@ -142,6 +151,18 @@ class KeystoneRuntime:
             if cam.name:
                 cameras[cid] = cam.name
         return cameras
+
+    def _sites_status(self) -> list[dict[str, Any]]:
+        # Seed view only: console topology stays behind the authorized
+        # GET api/sites read (x-token), never in the unauthenticated page seed.
+        return [
+            {
+                "id": site.id,
+                "enabled": site.enabled,
+                "mask_prefix": site.mask_prefix,
+            }
+            for site in self.config.sites.values()
+        ]
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
@@ -202,18 +223,7 @@ class KeystoneRuntime:
             },
             "cameras": self._status_cameras(),
             "sitesWritable": bool(self.config.controller.api_key),
-            "sites": [
-                {
-                    "id": site.id,
-                    "enabled": site.enabled,
-                    "controller_host": site.controller_host,
-                    "mask_prefix": site.mask_prefix,
-                    "aliases": list(site.aliases),
-                    "controller_ips": list(site.controller_ips),
-                    "trusted_peers": list(site.trusted_peers),
-                }
-                for site in self.config.sites.values()
-            ],
+            "sites": self._sites_status(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},

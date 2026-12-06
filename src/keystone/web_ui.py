@@ -350,7 +350,7 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
-    def _sites_snapshot() -> list[dict[str, Any]]:
+    def _sites_snapshot(*, full: bool = False) -> list[dict[str, Any]]:
         if config is None:
             return []
         merged = read_sites_overlay(config.state_dir)
@@ -365,10 +365,26 @@ def create_status_app(
                 "trusted_peers": list(site.trusted_peers),
             }
             merged[site.id] = entry | (merged.get(site.id) or {})
+        if not full:
+            # Console topology (hosts, IPs, adoption CIDRs) only for authorized
+            # readers — LAN exposure must not leak the adoption guard.
+            keep = ("id", "enabled", "mask_prefix")
+            return [{k: v for k, v in merged[k].items() if k in keep} for k in sorted(merged)]
         return [merged[k] for k in sorted(merged)]
 
-    async def api_sites(_request: web.Request) -> web.Response:
-        return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
+    async def api_sites(request: web.Request) -> web.Response:
+        full = bool(
+            config is not None
+            and config.controller.api_key
+            and hmac.compare_digest(
+                str(request.headers.get("x-token") or "").strip(),
+                config.controller.api_key,
+            )
+        )
+        return web.json_response(
+            {"sites": _sites_snapshot(full=full)},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def api_sites_write(request: web.Request) -> web.Response:
         if config is None or not config.controller.api_key:

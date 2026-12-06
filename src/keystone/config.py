@@ -64,12 +64,9 @@ class SiteConfig:
     controller_ips: list[str] = field(default_factory=list)  # pre-known console IPs (skips DNS)
     trusted_peers: list[str] = field(default_factory=list)  # adoption-source CIDRs (e.g. VPN egress)
     enabled: bool = True
-    mask_prefix: str = ""  # label namespace for this site's cameras (e.g. "Acme")
-    aliases: list[str] = field(default_factory=list)  # console host aliases (tunnel DNS names)
-    attach_mac: str = ""  # AI Key MAC to announce for this site
-    attach_aiport_mac: str = ""  # AI Port MAC to announce for this site
-    aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[]
-    attach_mac: str = ""  # AI Key MAC to announce site-side (keystone-attach)
+    mask_prefix: str = ""  # label namespace applied to this site's camera names (e.g. "Acme")
+    aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[] (tunnel DNS names)
+    attach_mac: str = ""  # AI Key MAC to announce site-side (keystone announce --site)
     attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
 
 
@@ -569,6 +566,11 @@ class Config:
                         f"sites.{site.id}.controller_ips: use canonical form {canonical} not {ip!r}"
                     ) from None
             site.aliases = [a.strip() for a in site.aliases if a.strip()]
+            site.mask_prefix = site.mask_prefix.strip()
+            if site.mask_prefix and not re.fullmatch(r"[A-Za-z0-9 .#_-]{1,32}", site.mask_prefix):
+                raise ValueError(
+                    f"sites.{site.id}.mask_prefix must be 1-32 chars of letters, digits, space, ., #, _, -"
+                ) from None
             if site.attach_mac:
                 site.attach_mac = normalize_mac(site.attach_mac)
             if site.attach_aiport_mac:

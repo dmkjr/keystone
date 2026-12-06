@@ -74,7 +74,12 @@ from .auth import (
     site_hosts_match,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_camera_id
+from .config import (
+    PROTECT_API_PORT,
+    CameraContextConfig,
+    Config,
+    normalize_camera_id,
+)
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -118,9 +123,28 @@ def _lookup_configured_camera_name(
     return ""
 
 
+def _site_mask_for_camera(config: Config, camera: dict) -> str:
+    """Mask prefix of the joined site whose console is serving this camera poll.
+
+    A joined site's Protect console answers the camera-name poll through its
+    own tunnel host (its controller_host or an alias), so the poll source
+    identifies which site's cameras need label namespacing.
+    """
+    poll_host = camera.get("_poll_host", "")
+    if not poll_host:
+        return ""
+    for site in config.sites.values():
+        if not site.enabled or not site.mask_prefix:
+            continue
+        if poll_host in (site.controller_host, *site.aliases):
+            return site.mask_prefix
+    return ""
+
+
 def parse_protect_camera_names(
     cameras: Any,
     configured_cameras: Mapping[str, CameraContextConfig],
+    site_mask_for_camera: Callable[[dict], str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Map Protect camera IDs and MACs to display names, keeping configured aliases ahead."""
     if not isinstance(cameras, list):
@@ -143,6 +167,13 @@ def parse_protect_camera_names(
         clean_name = raw_name.strip()
         if not clean_name:
             continue
+        if alias is None or alias == "":
+            # Only names the console itself reports get namespaced by the
+            # site that served the poll, so joined-site cameras never collide
+            # with the primary site's cameras.
+            mask = site_mask_for_camera(camera) if site_mask_for_camera else ""
+            if mask and not clean_name.startswith(f"{mask} "):
+                clean_name = f"{mask} {clean_name}"
         if camera_mac:
             norm_mac = normalize_camera_id(camera_mac)
             normalized[norm_mac] = clean_name
@@ -157,42 +188,68 @@ async def poll_protect_camera_names(
     config: Config,
     on_cameras: Callable[[Any], None],
 ) -> None:
-    """Periodically refresh Protect camera names via the Integration API."""
-    controller = config.controller
-    host = controller.host.strip("[]")
-    url = URL.build(
-        scheme="https",
-        host=host,
-        port=PROTECT_API_PORT,
-        path="/proxy/protect/integration/v1/cameras",
-    )
-    fingerprint = None
+    """Periodically refresh Protect camera names via the Integration API.
+
+    Polls the primary controller plus every enabled joined site's console (via
+    its tunnel host), stamping each camera with its poll source host so per-site
+    label masking (sites.*.mask_prefix) can namespace joined-site cameras.
+    """
+    hosts: list[str] = [config.controller.host.strip("[]")]
+    seen = set(hosts)
+    for site in config.sites.values():
+        if not site.enabled or not site.controller_host:
+            continue
+        host = site.controller_host.strip("[]")
+        if host not in seen:
+            hosts.append(host)
+            seen.add(host)
+    fingerprints: dict[str, aiohttp.Fingerprint] = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
-            try:
-                if fingerprint is None:
-                    digest, _ = await asyncio.to_thread(
-                        load_or_pin_fingerprint,
-                        config.state_dir,
-                        "api",
+            for host in hosts:
+                try:
+                    fingerprint = fingerprints.get(host)
+                    if fingerprint is None:
+                        digest, _ = await asyncio.to_thread(
+                            load_or_pin_fingerprint,
+                            config.state_dir,
+                            "api",
+                            host,
+                            PROTECT_API_PORT,
+                            configured_fingerprint=config.controller.api_fingerprint,
+                            auto_pin=config.controller.auto_pin_tls,
+                        )
+                        fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
+                        fingerprints[host] = fingerprint
+                    async with session.get(
+                        URL.build(
+                            scheme="https",
+                            host=host,
+                            port=PROTECT_API_PORT,
+                            path="/proxy/protect/integration/v1/cameras",
+                        ),
+                        headers={"X-API-KEY": config.controller.api_key},
+                        ssl=fingerprint,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status != 200:
+                            LOG.warning(
+                                "Protect camera name lookup (%s) returned HTTP %d",
+                                host,
+                                response.status,
+                            )
+                        else:
+                            cameras = await response.json()
+                            for camera in cameras if isinstance(cameras, list) else []:
+                                if isinstance(camera, dict):
+                                    camera["_poll_host"] = host
+                            on_cameras(cameras)
+                except (OSError, ValueError, aiohttp.ClientError) as exc:
+                    LOG.warning(
+                        "Protect camera name lookup failed (%s): %s",
                         host,
-                        PROTECT_API_PORT,
-                        configured_fingerprint=controller.api_fingerprint,
-                        auto_pin=controller.auto_pin_tls,
+                        type(exc).__name__,
                     )
-                    fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
-                async with session.get(
-                    url,
-                    headers={"X-API-KEY": controller.api_key},
-                    ssl=fingerprint,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status != 200:
-                        LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
-                    else:
-                        on_cameras(await response.json())
-            except (OSError, ValueError, aiohttp.ClientError) as exc:
-                LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
 
 
@@ -686,7 +743,11 @@ class AiPortService:
 
     def _update_camera_names(self, cameras: Any) -> None:
         self._protect_camera_names, self._protect_camera_display_names = (
-            parse_protect_camera_names(cameras, self.config.cameras)
+            parse_protect_camera_names(
+                cameras,
+                self.config.cameras,
+                lambda camera: _site_mask_for_camera(self.config, camera),
+            )
         )
 
     @property

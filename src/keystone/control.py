@@ -487,8 +487,9 @@ class ControlService:
     async def _http_adopt(self, request: web.Request) -> web.Response:
         controller = self.config.controller
         controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
-        site_match = self._match_site(request.remote, request.app.get("_site_hint"))
-        if site_match is None and not is_controller_peer(
+        site_hint = _site_from_path(request.path)
+        site_match = await self._match_site(request.remote, site_hint) if site_hint else None
+        if site_match is None and site_hint is None and not is_controller_peer(
             request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
         ):
             LOG.warning(
@@ -515,7 +516,7 @@ class ControlService:
                 LOG.warning("Rejected %s from %s: device reset during adoption", request.path, request.remote)
                 return web.json_response({"error": "Device reset"}, status=409)
             is_readopt = request.path.rstrip("/").endswith("/readopt")
-            site_id = _site_from_path(request.path)
+            site_id = site_hint if site_match is not None else None
             if site_id and self.store.site_adopted(site_id) and not is_readopt:
                 LOG.warning("Rejected %s from %s: site already adopted", request.path, request.remote)
                 return web.json_response({"error": "Already adopted"}, status=409)

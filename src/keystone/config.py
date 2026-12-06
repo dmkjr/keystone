@@ -505,7 +505,7 @@ class Config:
 
     def validate_sites(self) -> None:
         """Normalize sites.* entries (ids, peers, pre-known console IPs, attach MACs)."""
-        from ipaddress import ip_address
+        from ipaddress import ip_address, ip_network
 
         for site in self.sites.values():
             if not site.id:
@@ -522,6 +522,14 @@ class Config:
                     canonical = ip_address(ip)
                 except ValueError:
                     raise ValueError(f"sites.{site.id}.controller_ips: invalid IP {ip!r}") from None
+                if canonical in ip_network("192.0.2.0/24") or canonical in ip_network(
+                    "198.51.100.0/24"
+                ) or canonical in ip_network("203.0.113.0/24"):
+                    raise ValueError(
+                        f"sites.{site.id}.controller_ips: {ip!r} is an RFC 5737 documentation IP; "
+                        "shared configs must use real routable addresses, and private LAN IPs "
+                        "belong behind the site's tunnel, not in this repo"
+                    ) from None
                 if str(canonical) != ip:
                     raise ValueError(
                         f"sites.{site.id}.controller_ips: use canonical form {canonical} not {ip!r}"

@@ -148,6 +148,7 @@ class SearchService:
                         self.config.controller.search_port,
                         configured_fingerprint=self.config.controller.search_fingerprint,
                         auto_pin=self.config.controller.auto_pin_tls,
+                        adopt_legacy=True,
                     )
                 self._ensure_search_session()
                 await self._connect_once()

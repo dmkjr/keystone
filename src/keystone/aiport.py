@@ -251,6 +251,9 @@ async def poll_protect_camera_names(
                             PROTECT_API_PORT,
                             configured_fingerprint=api_fingerprint,
                             auto_pin=auto_pin,
+                            # Only the primary console may adopt the pre-multi-site
+                            # host-less pin file; a joined site has its own cert.
+                            adopt_legacy=(host == normalize_console_host(config.controller.host)),
                         )
                         fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
                         fingerprints[host] = fingerprint

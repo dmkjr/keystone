@@ -475,10 +475,10 @@ def create_status_app(
         for site_id, entry in sites_raw.items():
             if not isinstance(entry, dict):
                 raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
-            # Credentials are never accepted from the browser: a per-site API key
-            # belongs in config.yaml, and accepting it here would both store it in
-            # the overlay and echo it back through the site list.
-            for secret in ("api_key", "api_fingerprint"):
+            # Credentials are never accepted from the browser: per-site keys and
+            # pins belong in config.yaml, and accepting them here would both store
+            # them in the overlay and echo them back through the site list.
+            for secret in ("api_key", "api_fingerprint", "media_fingerprint"):
                 if secret in entry:
                     raise web.HTTPBadRequest(
                         text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
@@ -488,7 +488,11 @@ def create_status_app(
             # Repointing it at a different console through the dashboard would
             # send that key (and its pin) to a host the browser chose.
             file_entry = config.sites_file_mapping.get(str(site_id).strip().lower()) or {}
-            if file_entry.get("api_key") or file_entry.get("api_fingerprint"):
+            if (
+                file_entry.get("api_key")
+                or file_entry.get("api_fingerprint")
+                or file_entry.get("media_fingerprint")
+            ):
                 for field in ("controller_host", "controller_ips", "aliases"):
                     if field in entry and entry[field] != file_entry.get(field):
                         raise web.HTTPBadRequest(
@@ -496,7 +500,13 @@ def create_status_app(
                             "while this site's credentials come from config.yaml; edit "
                             "config.yaml instead"
                         )
-            merged[str(site_id)] = entry
+            # Merge the patch into the existing entry instead of replacing it: the
+            # dashboard only knows id/enabled/mask_prefix, so a wholesale replace
+            # would drop controller_host, controller_ips, aliases and trusted_peers.
+            existing = merged.get(str(site_id))
+            base_entry = dict(existing) if isinstance(existing, dict) else {}
+            base_entry.update(entry)
+            merged[str(site_id)] = base_entry
         candidate = Config()
         _merge_dict(candidate, {"sites": merged})
         try:
@@ -507,8 +517,20 @@ def create_status_app(
             # Re-read and re-merge inside the lock so two concurrent PUTs
             # cannot each clobber the other's sites.
             current = read_sites_overlay(config.state_dir)
-            final = {**current, **{str(k): dict(v) for k, v in sites_raw.items()}}
-            final = {k: v for k, v in final.items() if v is not None}
+            final: dict[str, dict[str, Any]] = {
+                str(k): dict(v) for k, v in current.items() if isinstance(v, dict)
+            }
+            # Patch semantics: the dashboard sends only the fields it owns
+            # (usually just `enabled`), so merge into the stored entry rather
+            # than replacing it and losing controller_host and friends.
+            for site_id, patch in sites_raw.items():
+                key = str(site_id)
+                if patch is None:
+                    final.pop(key, None)
+                    continue
+                base = dict(final.get(key) or {})
+                base.update(patch)
+                final[key] = base
             # config.yaml sites are not part of the overlay: keep them in the live
             # config so a dashboard save cannot drop them (their _site_connect
             # loops would otherwise end).

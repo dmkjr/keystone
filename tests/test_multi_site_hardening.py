@@ -632,12 +632,14 @@ async def test_site_media_session_uses_media_fingerprint_not_api(tmp_path, monke
     seen = {}
     real = tls_mod.load_or_pin_fingerprint
 
-    def spy(state_dir, channel, host, port, *, configured_fingerprint="", auto_pin=True):
+    def spy(state_dir, channel, host, port, *, configured_fingerprint="",
+            auto_pin=True, adopt_legacy=False):
         seen["channel"] = channel
         seen["configured"] = configured_fingerprint
         seen["port"] = port
         return real(state_dir, channel, host, port,
-                    configured_fingerprint=configured_fingerprint, auto_pin=auto_pin)
+                    configured_fingerprint=configured_fingerprint,
+                    auto_pin=auto_pin, adopt_legacy=adopt_legacy)
 
     monkeypatch.setattr(worker_mod, "load_or_pin_fingerprint", spy)
 
@@ -680,7 +682,9 @@ def test_legacy_hostless_pin_is_adopted(tmp_path):
     from keystone.tls import load_or_pin_fingerprint
 
     (tmp_path / "controller-media.sha256").write_text("dd" * 32 + "\n", encoding="ascii")
-    got, _ = load_or_pin_fingerprint(tmp_path, "media", "192.0.2.10", 7444, auto_pin=False)
+    got, _ = load_or_pin_fingerprint(
+        tmp_path, "media", "192.0.2.10", 7444, auto_pin=False, adopt_legacy=True
+    )
     assert got == "dd" * 32
     assert (tmp_path / "controller-media-192.0.2.10.sha256").is_file()
 
@@ -741,3 +745,154 @@ async def test_all_proxy_markers_block_loopback_trust(tmp_path, header):
         await put_handler(
             _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN", extra_headers={header: "x"})
         )
+
+
+# ============================================================ round 9 (4 findings)
+
+
+# --- 1. IPv6 consoles keep distinct pins
+
+
+def test_ipv6_consoles_get_independent_pins(tmp_path):
+    from keystone.tls import _pin_slug, load_or_pin_fingerprint
+
+    # A bare IPv6 address must not be truncated at the first colon.
+    assert _pin_slug("fd00::10") != _pin_slug("fd00::20")
+    assert _pin_slug("fd00::10") == "fd00__10"
+    # Bracketed v6-with-port still drops the port.
+    assert _pin_slug("[fd00::10]:7444") == "fd00__10"
+    # v4/hostname with a port still drops it.
+    assert _pin_slug("10.0.5.1:7444") == "10.0.5.1"
+
+    a, pem_a = load_or_pin_fingerprint(
+        tmp_path, "media", "fd00::10", 7444, configured_fingerprint="aa" * 32
+    )
+    b, pem_b = load_or_pin_fingerprint(
+        tmp_path, "media", "fd00::20", 7444, configured_fingerprint="bb" * 32
+    )
+    assert a == "aa" * 32 and b == "bb" * 32
+    assert pem_a != pem_b
+
+    assert load_or_pin_fingerprint(tmp_path, "media", "fd00::10", 7444)[0] == "aa" * 32
+    assert load_or_pin_fingerprint(tmp_path, "media", "fd00::20", 7444)[0] == "bb" * 32
+
+
+# --- 2. legacy host-less pin is adopted by the PRIMARY only, and retired
+
+
+def test_legacy_pin_adopted_only_by_primary(tmp_path, monkeypatch):
+    from keystone import tls as tls_mod
+
+    legacy = tmp_path / "controller-media.sha256"
+    legacy.write_text("dd" * 32 + "\n", encoding="ascii")
+
+    # Primary: adopts, and the shared file is retired so it cannot be reused.
+    got, _ = tls_mod.load_or_pin_fingerprint(
+        tmp_path, "media", "192.0.2.10", 7444, auto_pin=False, adopt_legacy=True
+    )
+    assert got == "dd" * 32
+    assert (tmp_path / "controller-media-192.0.2.10.sha256").is_file()
+    assert not legacy.exists(), "legacy pin must be retired after adoption"
+
+    # A joined site with no pin and pinning off must fail closed, not inherit.
+    with pytest.raises(ValueError):
+        tls_mod.load_or_pin_fingerprint(
+            tmp_path, "media", "10.0.5.1", 7444, auto_pin=False, adopt_legacy=False
+        )
+
+
+def test_joined_site_tofus_its_own_cert_not_the_legacy_pin(tmp_path, monkeypatch):
+    from keystone import tls as tls_mod
+
+    (tmp_path / "controller-media.sha256").write_text("dd" * 32 + "\n", encoding="ascii")
+    monkeypatch.setattr(tls_mod, "fetch_peer_certificate_der", lambda host, port: b"site-cert")
+    monkeypatch.setattr(tls_mod, "cert_fingerprint_sha256", lambda der: "ee" * 32)
+
+    got, _ = tls_mod.load_or_pin_fingerprint(
+        tmp_path, "media", "10.0.5.1", 7444, auto_pin=True, adopt_legacy=False
+    )
+    assert got == "ee" * 32, "a joined site must TOFU its own certificate"
+    # The primary's legacy file is untouched and still available to the primary.
+    assert (tmp_path / "controller-media.sha256").is_file()
+
+
+# --- 3. media_fingerprint is guarded like the other credentials
+
+
+async def test_put_rejects_media_fingerprint(tmp_path):
+    cfg = _sites_cfg(tmp_path)
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"media_fingerprint": "ff" * 32}}}
+    )
+    with pytest.raises(web.HTTPBadRequest) as err:
+        await handler(req)
+    assert "media_fingerprint" in str(err.value.text)
+
+
+async def test_put_cannot_change_host_of_site_whose_media_pin_is_in_file(tmp_path):
+    from keystone.config import write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites_file_mapping = {
+        "acme": {"controller_host": "10.0.5.1", "media_fingerprint": "ff" * 32}
+    }
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.5.1")}
+    write_sites_overlay(cfg.state_dir, {})
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"controller_host": "10.9.9.9"}}}
+    )
+    with pytest.raises(web.HTTPBadRequest):
+        await handler(req)
+
+
+# --- 4. a one-site toggle leaves other sites and host fields intact
+
+
+async def test_toggle_patches_only_its_site(tmp_path):
+    from keystone.config import read_sites_overlay, write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites = {
+        "acme": SiteConfig(id="acme", controller_host="10.0.5.1", controller_ips=["10.0.5.1"]),
+        "beta": SiteConfig(id="beta", controller_host="10.0.6.1", mask_prefix="Beta"),
+    }
+    write_sites_overlay(
+        cfg.state_dir,
+        {
+            "acme": {"controller_host": "10.0.5.1", "controller_ips": ["10.0.5.1"],
+                     "aliases": ["acme-tunnel"], "enabled": True},
+            "beta": {"controller_host": "10.0.6.1", "mask_prefix": "Beta", "enabled": True},
+        },
+    )
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    # What the fixed client sends: a patch for ONE site only.
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"enabled": False}}}
+    )
+    assert (await handler(req)).status == 200
+
+    overlay = read_sites_overlay(cfg.state_dir)
+    assert overlay["acme"]["enabled"] is False
+    # Host fields the dashboard never received must survive the patch.
+    assert overlay["acme"]["controller_host"] == "10.0.5.1"
+    assert overlay["acme"]["controller_ips"] == ["10.0.5.1"]
+    assert overlay["acme"]["aliases"] == ["acme-tunnel"]
+    # The other site is untouched and still enabled.
+    assert overlay["beta"]["enabled"] is True
+    assert overlay["beta"]["controller_host"] == "10.0.6.1"

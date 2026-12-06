@@ -371,6 +371,7 @@ class KeystoneRuntime:
             self.config.controller.control_port,
             configured_fingerprint=self.config.controller.control_fingerprint,
             auto_pin=self.config.controller.auto_pin_tls,
+            adopt_legacy=True,
         )
 
         search_fp: str | None = None
@@ -398,6 +399,7 @@ class KeystoneRuntime:
                         self.config.controller.search_port,
                         configured_fingerprint=self.config.controller.search_fingerprint,
                         auto_pin=self.config.controller.auto_pin_tls,
+                        adopt_legacy=True,
                     )
                 except Exception as exc:
                     LOG.warning(

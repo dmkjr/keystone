@@ -2994,6 +2994,8 @@ class WorkerService:
             # Honour the operator setting: with auto_pin_tls off and no pin
             # configured, fail closed instead of silently trusting a cert.
             auto_pin=self.config.controller.auto_pin_tls,
+            # Never adopt the primary console's legacy host-less pin here.
+            adopt_legacy=False,
         )
         session = aiohttp.ClientSession(
             connector=PinnedTCPConnector(

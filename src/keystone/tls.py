@@ -124,9 +124,11 @@ def _pin_slug(host: str) -> str:
     """Filesystem-safe, collision-resistant host component for pin filenames."""
     raw = str(host or "").strip().lower()
     if raw.startswith("[") and "]" in raw:
-        raw = raw[1:raw.index("]")]
-    else:
-        raw = raw.split(":")[0]
+        raw = raw[1:raw.index("]")]  # [v6]:port
+    elif raw.count(":") == 1:
+        raw = raw.split(":")[0]  # v4:port or host:port
+    # A bare IPv6 address keeps every group: splitting on ":" would collapse
+    # fd00::10 and fd00::20 to "fd00" and hand them one shared pin.
     slug = "".join(c if c.isalnum() or c in ".-" else "_" for c in raw).strip("._-")
     if not slug:
         return "unknown"
@@ -144,11 +146,17 @@ def load_or_pin_fingerprint(
     *,
     configured_fingerprint: str = "",
     auto_pin: bool = True,
+    adopt_legacy: bool = False,
 ) -> tuple[str, Path]:
     """Resolve the pinned SHA-256 fingerprint for a Protect controller channel.
 
     Protect 7.3+ can serve distinct self-signed certificates on control/media
     (7442/7444) vs. search (7443). Each channel pins its leaf cert independently.
+
+    ``adopt_legacy`` is for the primary console only: pre-multi-site installs
+    wrote a host-less ``controller-<channel>.sha256`` for it. A joined site must
+    never adopt that file — its console has its own certificate, so adopting the
+    primary's pin would fail it closed permanently.
     """
     state_dir.mkdir(parents=True, exist_ok=True)
     # Key the pin by channel AND host: in one state_dir every joined site would
@@ -157,8 +165,6 @@ def load_or_pin_fingerprint(
     safe_host = _pin_slug(host)
     pin_file = state_dir / f"controller-{channel}-{safe_host}.sha256"
     pem_file = state_dir / f"controller-{channel}-{safe_host}.pem"
-    legacy_pin = state_dir / f"controller-{channel}.sha256"
-    legacy_pem = state_dir / f"controller-{channel}.pem"
 
     if configured_fingerprint:
         expected = normalize_fingerprint(configured_fingerprint)
@@ -169,14 +175,22 @@ def load_or_pin_fingerprint(
         expected = normalize_fingerprint(pin_file.read_text(encoding="ascii"))
         return expected, pem_file
 
-    if legacy_pin.is_file():
-        # Pre-existing install: the host-less file was written for the primary
-        # console. Adopt it rather than forcing a re-TOFU on upgrade.
-        expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
-        pin_file.write_text(expected + "\n", encoding="ascii")
-        if legacy_pem.is_file():
-            pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
-        return expected, pem_file
+    if adopt_legacy:
+        legacy_pin = state_dir / f"controller-{channel}.sha256"
+        legacy_pem = state_dir / f"controller-{channel}.pem"
+        if legacy_pin.is_file():
+            expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
+            pin_file.write_text(expected + "\n", encoding="ascii")
+            if legacy_pem.is_file():
+                pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
+            # Retire the shared pair so it can never be adopted a second time by
+            # a different host.
+            for stale in (legacy_pin, legacy_pem):
+                try:
+                    stale.rename(stale.with_name(stale.name + ".adopted"))
+                except OSError:
+                    pass
+            return expected, pem_file
 
     if not auto_pin:
         raise ValueError(

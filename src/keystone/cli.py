@@ -95,6 +95,7 @@ def _cmd_trust(args: argparse.Namespace) -> int:
                 port,
                 configured_fingerprint=fp,
                 auto_pin=True,
+                adopt_legacy=True,
             )
             print(f"  -> pinned to {pin_path}")
     return 0

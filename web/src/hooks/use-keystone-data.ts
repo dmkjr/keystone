@@ -248,24 +248,19 @@ export function useKeystoneData(): KeystoneData {
 
   const toggleSite = useCallback(
     (id: string, enabled: boolean): Promise<boolean> => {
-      const current = status.sites ?? []
-      const sites: Record<string, Record<string, unknown>> = {}
-      for (const s of current) {
-        const key = String(s.id)
-        sites[key] = { ...s, id: key, enabled }
-      }
-      const entry = sites[id]
-      if (!entry) return Promise.resolve(false)
+      // Send ONLY this site's patch. The dashboard holds the redacted snapshot
+      // (id/enabled/mask_prefix), so echoing the whole map would rewrite every
+      // other site's entry and drop host fields the client never received.
       return fetch("api/sites", {
         method: "PUT",
         cache: "no-store",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ sites }),
+        body: JSON.stringify({ sites: { [id]: { enabled } } }),
       })
         .then((res) => res.ok)
         .catch(() => false)
     },
-    [status],
+    [],
   )
 
   return {

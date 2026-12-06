@@ -198,7 +198,7 @@ Open **UniFi Devices** and run `keystone doctor` again. With the dashboard enabl
 <details>
 <summary>Headless Mac mini (LaunchDaemons), AI Port TCP 443, local Ollama, config paths & upgrades</summary>
 
-- **Config, state & upgrades:** Config lives at `$(brew --prefix)/etc/keystone/config.yaml`, state and downloaded models at `$(brew --prefix)/var/lib/keystone`, and logs at `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone`, then rerun `install-daemons` with your original flags. These paths persist across upgrades.
+- **Config, state & upgrades:** Config lives at `$(brew --prefix)/etc/keystone/config.yaml`, state and downloaded models at `$(brew --prefix)/var/lib/keystone`, and logs at `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone`, then rerun `install-daemons` with your original flags. Rerun `keystone macos setup` once after upgrading from an older release so the PostgreSQL runtime role's grant is tightened to its least-privilege form. These paths persist across upgrades.
 - **Unattended setup & existing PostgreSQL clusters:** Run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`) and restricts Protect's PostgreSQL login to the controller's IPv4 address. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
 - **Headless Mac mini & AI Port TCP 443 (LaunchDaemons):** For startup before login or to bind the virtual AI Port on TCP `443`, set `aiport.enabled: true` in config (if wanted), then run:
 
@@ -309,7 +309,10 @@ vision:
 ```
 
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
+- **Gemini Developer API:** set `provider: openai-compatible`, `base_url: https://generativelanguage.googleapis.com/v1beta/openai/`, `model: gemini-3.1-flash-lite`, and `api_key: "${GEMINI_API_KEY}"`. Set `GEMINI_API_KEY` in the Keystone service environment. See [Google's OpenAI compatibility guide](https://ai.google.dev/gemini-api/docs/openai).
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
+
+For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL. For older proxy configs such as `/proxy`, a 404 triggers a retry at `/proxy/v1/chat/completions`. Set the full API path (such as `/proxy/v1`) to reach that route directly.
 
 To limit automatic event descriptions to specific detections, set `vision.caption_object_types: [person, animal]` or `KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal`. The valid types are `person`, `vehicle`, `animal`, and `package`. The default `[]` allows all events. With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list. Protect callbacks and configured Find Anything indexing continue for skipped events. On-demand AI Summaries remain available, and skipped events add no cross-camera sightings. The `keystone_captions_skipped_total{reason="object_type"}` counter is available at `/metrics`.
 
@@ -324,7 +327,7 @@ To stop spending compute on expired captions, set `vision.process_past_deadline:
 <details>
 <summary>Extra vision options (single-image models, camera layout hints)</summary>
 
-- OpenAI-compatible servers must accept image inputs and JSON mode (`response_format: {"type": "json_object"}`) on `/v1/chat/completions`.
+- For OpenAI-compatible servers, choose a model that accepts image inputs. Keystone requests JSON mode by default. If your server rejects it, set `vision.structured_output: none` to omit `response_format`.
 - If your model only accepts one image per request (or you want faster descriptions), set `vision.frame_layout: strip` to combine the 3 frames into one image, or `hybrid` for a motion strip plus one full-res keyframe. Lowering `vision.max_image_side` to `640` also speeds up prompt evaluation.
 - You can add optional per-camera layout hints under `cameras:` in [config.example.yaml](config.example.yaml) so descriptions know which way is entering vs. exiting or which road is the public street.
 
@@ -339,7 +342,7 @@ aiport:
   enabled: true
 ```
 
-Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI Port requires H.264 for live view and recordings. With H.265 (HEVC), detections can still work while Protect receives no video from the relay. Change the encoding on the camera or in the ONVIF bridge that provides the stream.
+Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI Port requires H.264 for live view and recordings. If a camera only sends H.265 (HEVC) and `acceleration.ffmpeg_hwaccel` is `auto` or `vaapi` with a usable VA-API render node, Keystone re-encodes the stream to H.264 on the GPU automatically. Otherwise detections can still work while Protect receives no video from the relay. Change the encoding on the camera or in the ONVIF bridge that provides the stream.
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
 
@@ -480,6 +483,23 @@ sites:
 - **Adoption:** the remote console adopts as normal (Key TCP 8080 / Port TCP 443 through the tunnel); Keystone keeps per-site adoption state alongside the primary site's.
 - **Per-site masking:** `mask_prefix` namespaces the joined site's camera labels, so two sites' cameras never collide in Find Anything results.
 - **Dashboard:** the **Sites** card lists joined sites with their mask and enable/disable control. Toggling from the dashboard requires `web.admin_token` (the card shows writes as unavailable until it's set), and edits persist in `state_dir/sites.json` (mode 0600). Both the full site list (console hosts, IPs, adoption CIDRs) and site edits require a loopback connection or TLS — a request carrying `X-Forwarded-For`/`Forwarded` is treated as remote, so put a proxy in front over HTTPS or use an SSH tunnel. Per-site credentials (`sites.<id>.api_key`, `api_fingerprint`) are set in `config.yaml` only: the dashboard rejects them and never echoes them back. Each joined site polls its own console with its own key; Keystone never sends the primary console's key to a site.
+
+### Find Anything with a Built-in AI Controller
+
+On a UNVR G2 running Protect 7.3.74 or later, Protect can split event indexing between Keystone and its Built-in AI Controller while routing Find Anything text queries to Keystone. Use the LAION-2B profile to match the embedding space observed on the Built-in AI Controller. This profile is also an option for setups that mix Keystone with a physical Ubiquiti AI Key. [Compatibility measurements in issue #246](https://github.com/seeARMS/keystone/issues/246)
+
+Set this in `config.yaml` and restart Keystone.
+
+```yaml
+embeddings:
+  backend: clip
+  model: laion-vit-l-14
+  quantization: fp32
+```
+
+Process environment equivalents are `KEYSTONE_EMBEDDINGS_BACKEND=clip`, `KEYSTONE_EMBEDDINGS_MODEL=laion-vit-l-14`, and `KEYSTONE_EMBEDDINGS_QUANTIZATION=fp32`. In Home Assistant, select `laion-vit-l-14` for **Find Anything model**. The LAION profile requires `fp32` and uses ONNX on all hosts. Check the active profile in `embeddings.modelProfile` at `/api/status`.
+
+OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles changes the vector space for both new events and queries. Previously indexed Keystone events need to be re-indexed with the selected profile to match its queries.
 
 ## Hardware & sizing
 
@@ -835,7 +855,7 @@ python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/sr
 Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 - Portions of Keystone's Protect UCP4 AI Key control, adoption/management, TLS pinning, worker/CLIP reverification, and AI Port adoption code are adapted from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) (Apache-2.0) and modified for Keystone; see [NOTICE](NOTICE).
-- Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (pinned to an immutable commit and SHA-256 verified on download).
+- Find Anything defaults to MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14). The optional MIT-licensed LAION-2B OpenCLIP weights use [Immich's ONNX export](https://huggingface.co/immich-app/ViT-L-14__laion2b-s32b-b82k/tree/e5110eda8c77f29d31f35237287eb7fe0b4508a0). Both are pinned to immutable commits and SHA-256 verified on download.
 - AI Port Smart Audio uses the MIT-licensed [Silero VAD](https://github.com/snakers4/silero-vad) v6.3 ONNX model (`alrmSpeak`, pinned to commit `63d4a2a`) and Apache-2.0 Google **YAMNet** ONNX via [audiomagic/yamnet-onnx](https://huggingface.co/audiomagic/yamnet-onnx) (all other 8 Protect audio alarms, pinned to commit `f25b741`, AudioSet ontology CC-BY-4.0); both are SHA-256 verified on download and load.
 - Optional speech-to-text uses MIT-licensed [OpenAI Whisper](https://github.com/openai/whisper) ONNX exports from [onnx-community](https://huggingface.co/onnx-community/whisper-base) (pinned to immutable commits and SHA-256 verified on download).
 - The default face models use [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified; the weights are licensed by InsightFace for non-commercial research purposes only. Optional OpenCV Zoo weights are listed under [model acknowledgments](NOTICE).

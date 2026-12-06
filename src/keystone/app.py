@@ -187,6 +187,7 @@ class KeystoneRuntime:
                 "enabled": ai_key,
                 "adopted": self.store.adopted if self.store else False,
                 "connected": self.control.connected if self.control else False,
+                "sitesConnected": (dict(self.control._site_connected) if self.control else {}),
                 "connections": self.control.connections if self.control else 0,
                 "lastError": self.control.last_error if self.control else None,
                 "consoleName": console_info.get("consoleName"),

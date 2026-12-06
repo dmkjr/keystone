@@ -386,6 +386,8 @@ def create_status_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    sites_write_lock = asyncio.Lock()
+
     async def api_sites_write(request: web.Request) -> web.Response:
         if config is None or not config.controller.api_key:
             raise web.HTTPServiceUnavailable(text="Set controller.api_key to allow dashboard site edits")
@@ -412,9 +414,21 @@ def create_status_app(
             candidate.validate_sites()
         except ValueError as exc:
             raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
-        await asyncio.to_thread(write_sites_overlay, config.state_dir, merged)
-        config.sites = sites_from_mapping(merged)
-        LOG.info("Dashboard updated sites (%d site(s) configured)", len(merged))
+        async with sites_write_lock:
+            # Re-read and re-merge inside the lock so two concurrent PUTs
+            # cannot each clobber the other's sites.
+            current = read_sites_overlay(config.state_dir)
+            final = {**current, **{str(k): dict(v) for k, v in sites_raw.items()}}
+            final = {k: v for k, v in final.items() if v is not None}
+            recheck = Config()
+            _merge_dict(recheck, {"sites": final})
+            try:
+                recheck.validate_sites()
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+            await asyncio.to_thread(write_sites_overlay, config.state_dir, final)
+            config.sites = sites_from_mapping(final)
+        LOG.info("Dashboard updated sites (%d site(s) configured)", len(final))
         return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/", index)

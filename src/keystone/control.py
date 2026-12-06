@@ -298,6 +298,10 @@ class ControlService:
                 return sid, ips
         return None
 
+    def sites_connected(self) -> dict[str, bool]:
+        """Per-site control socket state for the dashboard (site_id -> connected)."""
+        return dict(self._site_connected)
+
     def _credential_snapshot(self) -> tuple[dict[str, Any] | None, bool]:
         cred = self.store.state.get("credential")
         return (dict(cred) if isinstance(cred, dict) else None), self.store.adopted
@@ -525,7 +529,12 @@ class ControlService:
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if site_hint:
                 if site_match is None:
-                    site = self.config.sites[site_hint]
+                    site = self.config.sites.get(site_hint)
+                    if site is None:
+                        return web.json_response(
+                            {"error": "Site not configured in this service run (restart to pick up PUT api/sites)"},
+                            status=409,
+                        )
                     site_ips = set(site.controller_ips) or await asyncio.to_thread(
                         resolve_controller_ips, site.controller_host
                     )
@@ -562,7 +571,12 @@ class ControlService:
                 return web.json_response({"error": "Adoption hosts list required"}, status=400)
 
             if site_id:
-                site = self.config.sites[site_id]
+                site = self.config.sites.get(site_id)
+                if site is None:
+                    return web.json_response(
+                        {"error": "Site not configured in this service run (restart to pick up PUT api/sites)"},
+                        status=409,
+                    )
                 site_ips = set(site.controller_ips) or await asyncio.to_thread(
                     resolve_controller_ips, site.controller_host
                 )
@@ -594,7 +608,14 @@ class ControlService:
             self._last_protect_stt_enabled = None
             self._post_vlm_by_camera.clear()
             if site_id:
-                site = self.config.sites[site_id]
+                site = self.config.sites.get(site_id)
+                if site is None:
+                    # Site routes are registered at startup; a site added or
+                    # removed via the dashboard PUT is not adoptable until
+                    # restart. Answer 409 rather than crashing with KeyError.
+                    raise web.HTTPConflict(
+                        text="Site not configured in this service run (restart Keystone to pick up PUT api/sites)"
+                    )
                 self.store.set_site_adopted(
                     site_id,
                     token=token,
@@ -950,10 +971,14 @@ class ControlService:
                 else:
                     if site_id is not None:
                         self._site_ws[site_id] = ws
-                    if site_id is not None:
                         self._site_connected[site_id] = True
-                    self._ws = ws
-                    self.connected = True
+                    else:
+                        # self._ws / self.connected describe the PRIMARY
+                        # console only; site sockets live in _site_ws/_site_connected
+                        # so a site connection can never be closed by a primary
+                        # adopt, and status never misattributes connectivity.
+                        self._ws = ws
+                        self.connected = True
                     self.last_error = None
                     self.connections += 1
             if superseded:

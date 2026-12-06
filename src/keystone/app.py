@@ -171,6 +171,17 @@ class KeystoneRuntime:
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
+            "sites": [
+                {
+                    "id": site.id,
+                    "enabled": site.enabled,
+                    "controllerHost": site.controller_host,
+                    "maskPrefix": site.mask_prefix,
+                    "aliases": list(site.aliases),
+                    "controllerIps": list(site.controller_ips),
+                }
+                for site in self.config.sites.values()
+            ],
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -481,6 +492,7 @@ class KeystoneRuntime:
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
+                config=self.config,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
             )

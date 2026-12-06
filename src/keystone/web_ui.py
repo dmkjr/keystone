@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import html
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -28,11 +30,14 @@ from aiohttp.typedefs import Handler
 
 from .auth import normalize_ip
 from .brand import APP_NAME
+from .config import Config, _merge_dict, read_sites_overlay, write_sites_overlay
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+
+LOG = logging.getLogger(__name__)
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -241,6 +246,7 @@ def create_status_app(
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
+    config: Config | None = None,
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
 ) -> web.Application:
@@ -344,7 +350,60 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
+    def _sites_snapshot() -> list[dict[str, Any]]:
+        if config is None:
+            return []
+        merged = read_sites_overlay(config.state_dir)
+        for site in config.sites.values():
+            entry = {
+                "id": site.id,
+                "enabled": site.enabled,
+                "controller_host": site.controller_host,
+                "controller_ips": list(site.controller_ips),
+                "mask_prefix": site.mask_prefix,
+                "aliases": list(site.aliases),
+                "trusted_peers": list(site.trusted_peers),
+            }
+            merged[site.id] = entry | (merged.get(site.id) or {})
+        return [merged[k] for k in sorted(merged)]
+
+    async def api_sites(_request: web.Request) -> web.Response:
+        return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
+
+    async def api_sites_write(request: web.Request) -> web.Response:
+        if config is None or not config.controller.api_key:
+            raise web.HTTPServiceUnavailable(text="Set controller.api_key to allow dashboard site edits")
+        token = str(request.headers.get("x-token") or "").strip()
+        if not hmac.compare_digest(token, config.controller.api_key):
+            raise web.HTTPUnauthorized(text="Missing or incorrect dashboard write token")
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        sites_raw = payload.get("sites")
+        if not isinstance(sites_raw, dict):
+            raise web.HTTPBadRequest(text="'sites' must be an object keyed by site id")
+        merged = read_sites_overlay(config.state_dir)
+        for site_id, entry in sites_raw.items():
+            if not isinstance(entry, dict):
+                raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
+            merged[str(site_id)] = entry
+        candidate = Config()
+        _merge_dict(candidate, {"sites": merged})
+        try:
+            candidate.validate_sites()
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+        await asyncio.to_thread(write_sites_overlay, config.state_dir, merged)
+        config.sites = candidate.sites
+        LOG.info("Dashboard updated sites (%d site(s) configured)", len(merged))
+        return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/", index)
+    app.router.add_get("/api/sites", api_sites)
+    app.router.add_put("/api/sites", api_sites_write)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/activity", api_activity)

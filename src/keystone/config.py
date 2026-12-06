@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -934,6 +935,32 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 _merge_dict(current, value)
             else:
                 setattr(obj, key, value)
+
+
+def sites_overlay_path(state_dir: Path) -> Path:
+    return Path(state_dir) / "sites.json"
+
+
+def read_sites_overlay(state_dir: Path) -> dict[str, Any]:
+    """Return the persisted GUI-managed sites mapping ({} when absent or unreadable)."""
+    path = sites_overlay_path(Path(state_dir))
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    sites = raw.get("sites") if isinstance(raw, dict) else None
+    return {k: v for k, v in sites.items() if isinstance(v, dict)} if isinstance(sites, dict) else {}
+
+
+def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
+    """Atomically persist the sites overlay (temp file + rename) for the GUI to own."""
+    path = sites_overlay_path(Path(state_dir))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"sites": sites}, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(path)
 
 
 def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:

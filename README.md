@@ -479,7 +479,7 @@ sites:
 - **Getting discovered:** Protect finds an AI Key/Port by multicast discovery, which never crosses NAT. For each site, either run `keystone announce --site <id>` once after adoption, or run Keystone so its listeners are reachable through the site's tunnel (NetBird, Tailscale, S2S VPN, or a manual port-forward).
 - **Adoption:** the remote console adopts as normal (Key TCP 8080 / Port TCP 443 through the tunnel); Keystone keeps per-site adoption state alongside the primary site's.
 - **Per-site masking:** `mask_prefix` namespaces the joined site's camera labels, so two sites' cameras never collide in Find Anything results.
-- **Dashboard:** the **Sites** card lists joined sites with their mask and enable/disable control. Toggling from the dashboard requires `controller.api_key` (the card shows writes as unavailable until it's set), and edits persist in `state_dir/sites.json` (mode 0600).
+- **Dashboard:** the **Sites** card lists joined sites with their mask and enable/disable control. Toggling from the dashboard requires `web.admin_token` (the card shows writes as unavailable until it's set), and edits persist in `state_dir/sites.json` (mode 0600). Writes must come from a loopback connection or over TLS. Each joined site polls its own console with its own `sites.<id>.api_key`; Keystone never sends the primary console's key to a site.
 
 ## Hardware & sizing
 

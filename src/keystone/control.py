@@ -306,6 +306,24 @@ class ControlService:
         """Per-site control socket state for the dashboard (site_id -> connected)."""
         return dict(self._site_connected)
 
+    def _set_site_state(self, site_id: str, key: str, value: Any) -> None:
+        """Store a command's state under sites[site_id] instead of primary state.
+
+        Commands arrive on a site's own control socket; without this they would
+        overwrite the primary's console_info/name/timezone.
+        """
+        sites = self.store.state.setdefault("sites", {})
+        entry = sites.get(site_id)
+        if not isinstance(entry, dict):
+            entry = {"adopted": False}
+            sites[site_id] = entry
+        entry[key] = value
+
+    def _site_state(self, site_id: str, key: str) -> Any:
+        sites = self.store.state.get("sites")
+        entry = sites.get(site_id) if isinstance(sites, dict) else None
+        return entry.get(key) if isinstance(entry, dict) else None
+
     def _credential_snapshot(self) -> tuple[dict[str, Any] | None, bool]:
         cred = self.store.state.get("credential")
         return (dict(cred) if isinstance(cred, dict) else None), self.store.adopted
@@ -515,6 +533,19 @@ class ControlService:
                 controller.trusted_peers,
             )
             return web.json_response({"error": "Controller host not allowed"}, status=403)
+        if site_hint is not None and site_match is None:
+            # A hinted adopt is only legal from a peer of THAT site: the peer
+            # allowlist is the whole point of site_hint, and controller_ips is
+            # deliberately empty here, so falling through would let any LAN
+            # caller that passes device auth adopt or re-adopt (wipe) a site.
+            LOG.warning(
+                "Rejected %s from %s: %s is not a peer of site %s",
+                request.path,
+                request.remote,
+                request.remote,
+                site_hint,
+            )
+            return web.json_response({"error": "Controller host not allowed"}, status=403)
 
         async with self._lock:
             epoch = self._state_epoch
@@ -532,17 +563,9 @@ class ControlService:
                 return web.json_response({"error": "Device reset"}, status=409)
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if site_hint:
-                if site_match is None:
-                    site = self.config.sites.get(site_hint)
-                    if site is None:
-                        return web.json_response(
-                            {"error": "Site not configured in this service run (restart to pick up PUT api/sites)"},
-                            status=409,
-                        )
-                    site_ips = set(site.controller_ips) or await asyncio.to_thread(
-                        resolve_controller_ips, site.controller_host
-                    )
-                    site_match = (site_hint, site_ips)
+                # site_match is guaranteed non-None here: a hinted adopt from a
+                # non-peer was rejected above, and the config fallback that used
+                # to synthesize a match is gone (it let any LAN caller adopt).
                 site_id = site_hint
             else:
                 site_id = None
@@ -1034,11 +1057,15 @@ class ControlService:
                             # Commit the reset inline: a following CLOSE must not cancel the
                             # handler before it persists the unadopted state. A failed or
                             # superseded reset leaves the connection alive.
-                            if await self._handle_message(ws, msg, epoch, generation):
+                            if await self._handle_message(
+                                ws, msg, epoch, generation, site_id=site_id
+                            ):
                                 break
                             continue
                         task = asyncio.create_task(
-                            self._handle_message(ws, msg, epoch, generation)
+                            self._handle_message(
+                                ws, msg, epoch, generation, site_id=site_id
+                            )
                         )
                         handlers.add(task)
                         task.add_done_callback(handlers.discard)
@@ -1066,7 +1093,12 @@ class ControlService:
                         self._site_connected[site_id] = False
 
     async def _handle_message(
-        self, ws: aiohttp.ClientWebSocketResponse, msg: Any, epoch: int, generation: int
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        msg: Any,
+        epoch: int,
+        generation: int,
+        site_id: str | None = None,
     ) -> bool:
         msg_type = msg.header.get("type")
         if msg_type == "response":
@@ -1084,7 +1116,9 @@ class ControlService:
         reset_committed = False
         try:
             try:
-                result = await self._dispatch_command(action, msg.body, epoch, generation)
+                result = await self._dispatch_command(
+                    action, msg.body, epoch, generation, site_id=site_id
+                )
                 reply = make_response(req_id, result, error=None, error_code=0)
                 reset_committed = action == "factoryReset"
             except CommandError as exc:
@@ -1104,7 +1138,7 @@ class ControlService:
                 # Hold the enrollment barrier through the reply attempt; a failed or
                 # superseded reset never reaches this commit flag.
                 self._resetting = False
-            if reset_committed:
+            if reset_committed and site_id is None:
                 self._restart_after_factory_reset()
         return reset_committed
 
@@ -1167,6 +1201,7 @@ class ControlService:
         body: dict[str, Any],
         epoch: int | None = None,
         generation: int | None = None,
+        site_id: str | None = None,
     ) -> dict[str, Any]:
         if epoch is None:
             epoch = self._state_epoch
@@ -1185,12 +1220,19 @@ class ControlService:
             if isinstance(controller_info, dict):
                 async with self._lock:
                     self._ensure_current(epoch)
-                    self.store.state["console_info"] = controller_info
+                    if site_id:
+                        # A joined site's console info is that site's, never the
+                        # primary's: overwriting primary state from a site socket
+                        # would relabel the whole service.
+                        self._set_site_state(site_id, "console_info", controller_info)
+                    else:
+                        self.store.state["console_info"] = controller_info
                     self.store.save()
                 LOG.info(
-                    "Console linked: %s (Protect %s)",
+                    "Console linked: %s (Protect %s)%s",
                     controller_info.get("consoleName", "?"),
                     controller_info.get("protectVersion", "?"),
+                    f" for site {site_id}" if site_id else "",
                 )
             return body
 
@@ -1199,7 +1241,10 @@ class ControlService:
             if isinstance(hostname, str) and hostname:
                 async with self._lock:
                     self._ensure_current(epoch)
-                    self.store.state["name"] = hostname
+                    if site_id:
+                        self._set_site_state(site_id, "name", hostname)
+                    else:
+                        self.store.state["name"] = hostname
                     self.store.save()
             return body
 
@@ -1208,7 +1253,10 @@ class ControlService:
             if isinstance(tz, str) and tz:
                 async with self._lock:
                     self._ensure_current(epoch)
-                    self.store.state["timezone"] = tz
+                    if site_id:
+                        self._set_site_state(site_id, "timezone", tz)
+                    else:
+                        self.store.state["timezone"] = tz
                     self.store.save()
             return body
 
@@ -1258,11 +1306,21 @@ class ControlService:
         if action in {"updateLcmSettings", "networkStatus"}:
             async with self._lock:
                 self._ensure_current(epoch)
-                self.store.state[action] = body
+                if site_id:
+                    self._set_site_state(site_id, action, body)
+                else:
+                    self.store.state[action] = body
                 self.store.save()
             return body
 
         if action == "changeUserPassword":
+            if site_id:
+                # The device password is a single shared credential (it also keys
+                # PostgreSQL sync). A joined site must not re-key it for everyone.
+                raise CommandError(
+                    403,
+                    "changeUserPassword is not accepted on a joined site connection",
+                )                                                                   
             username = body.get("username")
             old_pw = body.get("passwordOld")
             new_pw = body.get("passwordNew")
@@ -1312,6 +1370,9 @@ class ControlService:
             return body
 
         if action == "factoryReset":
+            if site_id:
+                await self._factory_reset_site(site_id)
+                return {}
             await self._factory_reset(generation)
             return {}
 
@@ -1333,26 +1394,52 @@ class ControlService:
                     )
                 elif vision_on and new_summary is True and prev_summary is False:
                     LOG.info("Protect sent recognizeKeyFrames with postVLM=true (AI Summary enabled)")
-            return await self.job_handler({"command": "recognizeKeyFrames", "payload": body})
+            return await self.job_handler(
+                {"command": "recognizeKeyFrames", "payload": body, "site_id": site_id}
+            )
 
         if action == "speechToText":
             if not self.config.stt.enabled:
                 raise CommandError(95, "Speech-to-text is disabled")
             self._ensure_current(epoch)
-            return await self.job_handler({"command": "speechToText", "payload": body})
+            return await self.job_handler(
+                {"command": "speechToText", "payload": body, "site_id": site_id}
+            )
 
         if action == "RequestAI":
             self._ensure_current(epoch)
-            return await self.job_handler({"command": "RequestAI", "payload": body})
+            return await self.job_handler(
+                {"command": "RequestAI", "payload": body, "site_id": site_id}
+            )
 
         if action == "enhanceImage":
             if not self.config.enhance.enabled:
                 raise CommandError(95, "Face enhancement is disabled")
             self._ensure_current(epoch)
-            return await self.job_handler({"command": "enhanceImage", "payload": body})
+            return await self.job_handler(
+                {"command": "enhanceImage", "payload": body, "site_id": site_id}
+            )
 
         LOG.info("Unhandled Protect control action=%s (returning code 95)", action)
         raise CommandError(95, f"Unsupported command: {action}")
+
+    async def _factory_reset_site(self, site_id: str) -> None:
+        """Clear ONE joined site's adoption; primary state and the epoch are untouched.
+
+        Protect sends factoryReset when the operator removes the device. On a site
+        socket that means the site forgot us, not that the whole service was removed.
+        """
+        async with self._lock:
+            self.store.clear_site_adoption(site_id)
+            self.store.save()
+        LOG.info(
+            "Factory reset requested by joined site %s: cleared that site's adoption; "
+            "primary adoption and state kept",
+            site_id,
+        )
+        wake = self._site_wakes.get(site_id)
+        if wake is not None:
+            wake.set()
 
     async def _factory_reset(self, generation: int | None = None) -> None:
         """Clear adoption state so Protect can adopt this AI Key again after Remove.

@@ -226,7 +226,7 @@ class KeystoneRuntime:
                 ),
             },
             "cameras": self._status_cameras(),
-            "sitesWritable": bool(self.config.controller.api_key),
+            "sitesWritable": bool(self.config.web.admin_token),
             "sites": self._sites_status(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,

@@ -21,6 +21,7 @@ import unicodedata
 from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -84,6 +85,11 @@ if TYPE_CHECKING:
     from .aiport_detector import YoloxDetector
 
 LOG = logging.getLogger(__name__)
+
+# Which joined site's console a job belongs to (None = the primary console).
+# Jobs arrive on a site's own control socket; media URLs in their payloads must
+# resolve against THAT site's console, never the primary's.
+_JOB_SITE: ContextVar[str | None] = ContextVar("keystone_job_site", default=None)
 
 _CAMERA_SUMMARY_DISABLED = "AI Summary is turned off for this camera in Keystone."
 _SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
@@ -458,6 +464,7 @@ class _QueuedJob:
     timings: dict[str, float] = field(default_factory=dict, compare=False)
     caption_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
+    site_id: str | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
         now = time.monotonic()
@@ -2821,12 +2828,23 @@ class WorkerService:
             result.elapsed_ms,
         )
 
-    @property
-    def media_origin(self) -> str:
-        host = self.config.controller.host
+    def _origin_for_site(self, site_id: str | None) -> str:
+        if site_id:
+            site = self.config.sites.get(site_id)
+            if site is None:
+                # Fail closed: an unknown site must never fall back to the primary
+                # console, or a site socket could name primary media paths.
+                raise ValueError(f"Refusing media URL for unknown site: {site_id!r}")
+            host = site.controller_host or self.config.controller.host
+        else:
+            host = self.config.controller.host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         return f"https://{host}:{self.config.controller.media_port}"
+
+    @property
+    def media_origin(self) -> str:
+        return self._origin_for_site(_JOB_SITE.get())
 
     def _controller_headers(self) -> dict[str, str]:
         return {
@@ -2836,12 +2854,19 @@ class WorkerService:
         }
 
     def _resolve_controller_url(self, raw: str) -> str:
+        site_id = _JOB_SITE.get()
+        allowed_host = self.config.controller.host
+        if site_id:
+            site = self.config.sites.get(site_id)
+            if site is None:
+                raise ValueError(f"Refusing media URL for unknown site: {site_id!r}")
+            allowed_host = site.controller_host or allowed_host
         if raw.startswith("https://") or raw.startswith("http://"):
             parsed = urlsplit(raw)
-            if parsed.hostname and parsed.hostname.lower() != self.config.controller.host.lower():
+            if parsed.hostname and parsed.hostname.lower() != allowed_host.lower():
                 raise ValueError(f"Refusing non-controller URL host: {parsed.hostname}")
             return raw
-        return urljoin(self.media_origin + "/", raw.lstrip("/"))
+        return urljoin(self._origin_for_site(site_id) + "/", raw.lstrip("/"))
 
     def _record_job_failure(self, operation: str, camera_id: str | None, cause: str) -> None:
         if operation not in _CAPTION_OPERATIONS:
@@ -2951,6 +2976,14 @@ class WorkerService:
         """Admit a Protect control command into the bounded priority queue."""
         cmd = envelope.get("command")
         body = envelope.get("payload") or {}
+        site_id = envelope.get("site_id")
+        token = _JOB_SITE.set(site_id)
+        try:
+            return await self._submit(cmd, body, site_id)
+        finally:
+            _JOB_SITE.reset(token)
+
+    async def _submit(self, cmd: Any, body: dict[str, Any], site_id: str | None) -> dict[str, Any]:
         now = time.monotonic()
 
         if cmd == "recognizeKeyFrames":
@@ -2982,6 +3015,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + budget,
+                site_id=site_id,
             )
         elif cmd == "RequestAI":
             target = str(body.get("targetUri") or "")
@@ -3014,6 +3048,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + min(timeout_ms / 1000.0, 120.0),
+                site_id=site_id,
             )
         elif cmd == "enhanceImage":
             job = self._admit_enhance(body, now)
@@ -3034,6 +3069,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + _STT_BUDGET_SECONDS,
+                site_id=site_id,
             )
         else:
             raise ValueError(f"Unsupported worker command={cmd!r}")
@@ -3116,6 +3152,7 @@ class WorkerService:
             res_url=res_url,
             admitted_at=now,
             deadline=now + _ENHANCE_BUDGET_SECONDS,
+            site_id=_JOB_SITE.get(),
         )
 
     @property
@@ -3196,7 +3233,11 @@ class WorkerService:
                     self._record_job_failure(job.operation, cam_id, "expired before it could run")
                     continue
                 async with asyncio.timeout(remaining):
-                    await self._execute(job)
+                    site_token = _JOB_SITE.set(job.site_id)
+                    try:
+                        await self._execute(job)
+                    finally:
+                        _JOB_SITE.reset(site_token)
                 self.completed += 1
                 if not job.caption_skipped:
                     self._record_job_success(job.operation)

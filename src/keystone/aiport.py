@@ -186,6 +186,40 @@ def parse_protect_camera_names(
     return normalized, display
 
 
+def protect_poll_targets(config: Config) -> list[tuple[str, str, str, bool]]:
+    """Hosts to poll for camera names, each with ITS OWN credentials.
+
+    A site console must never receive the primary's integration API key (that key
+    is a full credential for the primary console). A site with no api_key is
+    skipped rather than polled with the wrong key.
+    """
+    targets: list[tuple[str, str, str, bool]] = [
+        (
+            normalize_console_host(config.controller.host),
+            config.controller.api_key,
+            config.controller.api_fingerprint,
+            config.controller.auto_pin_tls,
+        )
+    ]
+    seen = {targets[0][0]}
+    for site in config.sites.values():
+        if not site.enabled or not site.controller_host:
+            continue
+        host = normalize_console_host(site.controller_host)
+        if not host or host in seen:
+            continue
+        if not site.api_key:
+            LOG.debug(
+                "Skipping Protect camera name poll for site %s: no sites.%s.api_key configured",
+                site.id,
+                site.id,
+            )
+            continue
+        targets.append((host, site.api_key, site.api_fingerprint, config.controller.auto_pin_tls))
+        seen.add(host)
+    return targets
+
+
 async def poll_protect_camera_names(
     config: Config,
     on_cameras: Callable[[Any], None],
@@ -196,19 +230,11 @@ async def poll_protect_camera_names(
     its tunnel host), stamping each camera with its poll source host so per-site
     label masking (sites.*.mask_prefix) can namespace joined-site cameras.
     """
-    hosts: list[str] = [normalize_console_host(config.controller.host)]
-    seen = set(hosts)
-    for site in config.sites.values():
-        if not site.enabled or not site.controller_host:
-            continue
-        host = normalize_console_host(site.controller_host)
-        if host and host not in seen:
-            hosts.append(host)
-            seen.add(host)
+    targets = protect_poll_targets(config)
     fingerprints: dict[str, aiohttp.Fingerprint] = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
-            for host in hosts:
+            for host, api_key, api_fingerprint, auto_pin in targets:
                 try:
                     fingerprint = fingerprints.get(host)
                     if fingerprint is None:
@@ -218,8 +244,8 @@ async def poll_protect_camera_names(
                             "api",
                             host,
                             PROTECT_API_PORT,
-                            configured_fingerprint=config.controller.api_fingerprint,
-                            auto_pin=config.controller.auto_pin_tls,
+                            configured_fingerprint=api_fingerprint,
+                            auto_pin=auto_pin,
                         )
                         fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
                         fingerprints[host] = fingerprint
@@ -230,7 +256,7 @@ async def poll_protect_camera_names(
                             port=PROTECT_API_PORT,
                             path="/proxy/protect/integration/v1/cameras",
                         ),
-                        headers={"X-API-KEY": config.controller.api_key},
+                        headers={"X-API-KEY": api_key},
                         ssl=fingerprint,
                         allow_redirects=False,
                     ) as response:

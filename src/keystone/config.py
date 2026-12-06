@@ -84,6 +84,8 @@ class SiteConfig:
     aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[] (tunnel DNS names)
     attach_mac: str = ""  # AI Key MAC to announce site-side (keystone announce --site)
     attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
+    api_key: str = field(default="", repr=False)  # this console's own integration API key
+    api_fingerprint: str = ""  # this console's UniFi OS HTTPS (443) fingerprint
 
 
 @dataclass
@@ -350,6 +352,10 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    # Token for the dashboard's site-admin endpoints (GET(full)/PUT /api/sites).
+    # Deliberately NOT controller.api_key: that is the Protect Integration API key,
+    # which the browser must send over plain HTTP and which joined sites receive.
+    admin_token: str = field(default="", repr=False)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -468,6 +474,9 @@ class Config:
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
     vehicles: dict[str, str] = field(default_factory=dict)
     sites: dict[str, SiteConfig] = field(default_factory=dict)
+    # Raw config.yaml `sites:` mapping, kept so a dashboard PUT (which writes only
+    # the sites.json overlay) cannot drop hand-written sites.
+    sites_file_mapping: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -1094,6 +1103,37 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
     return _parse_sites(mapping)
 
 
+def merge_site_mappings(
+    base: dict[str, Any], overlay: dict[str, Any]
+) -> dict[str, Any]:
+    """Overlay GUI-managed site entries on top of config-file site entries.
+
+    config.yaml defines the sites an operator wrote by hand; sites.json holds what
+    the dashboard last saved. Neither may erase the other: a site that exists only
+    in config.yaml must survive a dashboard PUT, and a site disabled in the
+    dashboard must still be disabled after a restart.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    for site_id, entry in base.items():
+        if isinstance(entry, dict):
+            merged[str(site_id).strip().lower()] = dict(entry)
+    for site_id, entry in overlay.items():
+        if not isinstance(entry, dict):
+            continue
+        key = str(site_id).strip().lower()
+        merged.setdefault(key, {}).update(entry)
+    return merged
+
+
+def _apply_sites_overlay(cfg: Config) -> None:
+    """Merge the persisted sites overlay over the config-file sites."""
+    overlay = read_sites_overlay(cfg.state_dir)
+    if not overlay:
+        return
+    merged = merge_site_mappings(cfg.sites_file_mapping, overlay)
+    cfg.sites = sites_from_mapping(merged)
+
+
 def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
     """Load config from YAML file (if present) and overlay environment variables."""
     cfg = Config()
@@ -1109,8 +1149,14 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
         _merge_dict(cfg, raw)
+        cfg.sites_file_mapping = {
+            str(k).strip().lower(): dict(v)
+            for k, v in (raw.get("sites") or {}).items()
+            if isinstance(v, dict)
+        }
 
     if not use_env:
+        _apply_sites_overlay(cfg)
         return cfg.resolve_defaults()
 
     # Environment variable overrides (all keyed through brand.env_var)
@@ -1329,10 +1375,12 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_ADMIN_TOKEN", cfg.web, "admin_token", str),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))
         if raw_val is not None and raw_val != "":
             setattr(target, attr, cast(raw_val))
 
+    _apply_sites_overlay(cfg)
     return cfg.resolve_defaults()

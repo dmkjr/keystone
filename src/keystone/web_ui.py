@@ -31,7 +31,14 @@ from aiohttp.typedefs import Handler
 
 from .auth import AuthRateLimiter, normalize_ip
 from .brand import APP_NAME
-from .config import Config, _merge_dict, read_sites_overlay, sites_from_mapping, write_sites_overlay
+from .config import (
+    Config,
+    _merge_dict,
+    merge_site_mappings,
+    read_sites_overlay,
+    sites_from_mapping,
+    write_sites_overlay,
+)
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -384,25 +391,51 @@ def create_status_app(
     sites_token_limiter = AuthRateLimiter()
 
     async def _sites_token_ok(request: web.Request) -> bool:
-        """Rate-limited x-token check shared by GET(full)/PUT /api/sites."""
+        """Rate-limited x-token check shared by GET(full)/PUT /api/sites.
+
+        Only a PRESENT-but-wrong token counts as a failure: a tokenless read is
+        the normal dashboard poll, and behind a shared proxy IP (Home Assistant
+        ingress) recording those would lock out writes for everyone. A non-ASCII
+        token must answer 401, not raise TypeError out of compare_digest.
+        """
+        got = str(request.headers.get("x-token") or "").strip()
+        if not got:
+            return False
         blocked = sites_token_limiter.check_blocked(request.remote)
         if blocked:
-            raise web.HTTPUnauthorized(
+            raise web.HTTPTooManyRequests(
                 text="Too many site token attempts",
                 headers={"Retry-After": str(max(1, math.ceil(blocked)))},
             )
-        expected = (config.controller.api_key if config else "") or ""
-        got = str(request.headers.get("x-token") or "").strip()
-        ok = bool(expected) and hmac.compare_digest(got, expected)
+        expected = ((config.web.admin_token if config else "") or "").strip()
+        ok = bool(expected) and hmac.compare_digest(
+            got.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+        )
         if ok:
             sites_token_limiter.record_success(request.remote)
         else:
             sites_token_limiter.record_failure(request.remote)
         return ok
 
+    def _sites_write_allowed_from(request: web.Request) -> bool:
+        """PUT /api/sites must come from loopback or over TLS.
+
+        The admin token otherwise crosses the network in clear text.
+        """
+        if request.secure:
+            return True
+        peer = normalize_ip(request.remote or "")
+        return peer in {"127.0.0.1", "::1"}
+
     async def api_sites_write(request: web.Request) -> web.Response:
-        if config is None or not config.controller.api_key:
-            raise web.HTTPServiceUnavailable(text="Set controller.api_key to allow dashboard site edits")
+        if config is None or not config.web.admin_token:
+            raise web.HTTPServiceUnavailable(
+                text="Set web.admin_token to allow dashboard site edits"
+            )
+        if not _sites_write_allowed_from(request):
+            raise web.HTTPForbidden(
+                text="Site edits require a loopback connection or TLS"
+            )
         if not await _sites_token_ok(request):
             raise web.HTTPUnauthorized(text="Missing or incorrect dashboard write token")
         try:
@@ -431,15 +464,19 @@ def create_status_app(
             current = read_sites_overlay(config.state_dir)
             final = {**current, **{str(k): dict(v) for k, v in sites_raw.items()}}
             final = {k: v for k, v in final.items() if v is not None}
+            # config.yaml sites are not part of the overlay: keep them in the live
+            # config so a dashboard save cannot drop them (their _site_connect
+            # loops would otherwise end).
+            live = merge_site_mappings(config.sites_file_mapping, final)
             recheck = Config()
-            _merge_dict(recheck, {"sites": final})
+            _merge_dict(recheck, {"sites": live})
             try:
                 recheck.validate_sites()
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
             await asyncio.to_thread(write_sites_overlay, config.state_dir, final)
-            config.sites = sites_from_mapping(final)
-        LOG.info("Dashboard updated sites (%d site(s) configured)", len(final))
+            config.sites = sites_from_mapping(live)
+        LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
         return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
 
     app.router.add_get("/", index)

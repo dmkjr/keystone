@@ -30,7 +30,7 @@ from aiohttp.typedefs import Handler
 
 from .auth import normalize_ip
 from .brand import APP_NAME
-from .config import Config, _merge_dict, read_sites_overlay, write_sites_overlay
+from .config import Config, _merge_dict, sites_from_mapping, write_sites_overlay
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -397,7 +397,7 @@ def create_status_app(
         except ValueError as exc:
             raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
         await asyncio.to_thread(write_sites_overlay, config.state_dir, merged)
-        config.sites = candidate.sites
+        config.sites = sites_from_mapping(merged)
         LOG.info("Dashboard updated sites (%d site(s) configured)", len(merged))
         return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
 

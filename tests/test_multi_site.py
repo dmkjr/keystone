@@ -136,3 +136,16 @@ def test_control_mgmt_routes_registered():
     assert "/api/sites/acme/adopt" in routes
     assert "/api/sites/acme/readopt" in routes
     assert "/api/adopt" in routes
+
+
+def test_write_sites_overlay_roundtrip(tmp_path, monkeypatch) -> None:
+    from keystone.config import Config, read_sites_overlay, sites_from_mapping, write_sites_overlay
+
+    write_sites_overlay(tmp_path, {"acme": {"id": "acme", "enabled": True, "controller_host": "10.0.5.1"}})
+    assert read_sites_overlay(tmp_path)["acme"]["controller_host"] == "10.0.5.1"
+
+    cfg = Config()
+    cfg.sites = sites_from_mapping(read_sites_overlay(tmp_path))
+    assert cfg.sites["acme"].enabled
+    cfg.validate_sites()
+    assert cfg.sites["acme"].controller_host == "10.0.5.1"

@@ -963,6 +963,10 @@ def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
+    return _parse_sites(mapping)
+
+
 def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
     """Load config from YAML file (if present) and overlay environment variables."""
     cfg = Config()

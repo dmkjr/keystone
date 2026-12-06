@@ -537,6 +537,7 @@ class AiPortService:
         self._session: aiohttp.ClientSession | None = None
         self._upload_session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._active_site: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}

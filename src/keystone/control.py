@@ -516,7 +516,16 @@ class ControlService:
                 LOG.warning("Rejected %s from %s: device reset during adoption", request.path, request.remote)
                 return web.json_response({"error": "Device reset"}, status=409)
             is_readopt = request.path.rstrip("/").endswith("/readopt")
-            site_id = site_hint if site_match is not None else None
+            if site_hint:
+                if site_match is None:
+                    site = self.config.sites[site_hint]
+                    site_ips = set(site.controller_ips) or await asyncio.to_thread(
+                        resolve_controller_ips, site.controller_host
+                    )
+                    site_match = (site_hint, site_ips)
+                site_id = site_hint
+            else:
+                site_id = None
             if site_id and self.store.site_adopted(site_id) and not is_readopt:
                 LOG.warning("Rejected %s from %s: site already adopted", request.path, request.remote)
                 return web.json_response({"error": "Already adopted"}, status=409)
@@ -591,7 +600,6 @@ class ControlService:
                     "mode": 0,
                     "token": token,
                 }
-                self.store.state["adopted"] = True
                 self._wake.set()
             self.store.save()
             self.last_error = None
@@ -605,8 +613,7 @@ class ControlService:
         return web.json_response({"status": "ok"})
 
     def _ws_headers(self, site_id: str | None = None) -> dict[str, str]:
-        site = self.config.sites.get(site_id) if site_id else None
-        advertise_ip = (site.controller_host if site and site.controller_ips else self.config.device.advertise_ip)
+        advertise_ip = self.config.device.advertise_ip
         headers = {
             "x-ident": self.store.mac,
             "x-type": self.config.device.model,
@@ -619,6 +626,10 @@ class ControlService:
         token = (self.store.state.get("management") or {}).get("token")
         if token and not self.store.adopted:
             headers["x-token"] = str(token)
+        if site_id:
+            site_mgmt = self.store.site_management(site_id) or {}
+            if site_mgmt.get("token") and not self.store.site_adopted(site_id):
+                headers["x-token"] = str(site_mgmt["token"])
         return headers
 
     async def start(self) -> None:
@@ -773,12 +784,7 @@ class ControlService:
             active_sites = self.store.active_site_ids()
             connect_site = active_sites[0] if not self.store.adopted and active_sites else None
             headers = self._ws_headers(connect_site)
-            if connect_site:
-                site_mgmt = self.store.site_management(connect_site) or {}
-                if site_mgmt.get("token") and not self.store.site_adopted(connect_site):
-                    headers["x-token"] = str(site_mgmt["token"])
-            else:
-                self._pending_token = headers.get("x-token")
+            self._pending_token = headers.get("x-token")
             generation = self._adoption_generation
             epoch = self._state_epoch
 

@@ -518,6 +518,14 @@ def _cmd_announce(args: argparse.Namespace) -> int:
         print("announce: no controller host configured (set controller.host or pass --host)", file=sys.stderr)
         return 1
     port = args.port if args.port is not None else cfg.device.discovery_controller_port
+    if args.site is None and not 1 <= int(port) <= 65535:
+        print(
+            "announce: pass --port <UDP_PORT> (or set device.discovery_controller_port). "
+            "On the Protect console, find unifi-protect's UDP discovery port with: "
+            "ss -ulpn | grep unifi-protect",
+            file=sys.stderr,
+        )
+        return 1
 
     site_id = args.site if getattr(args, "site", None) else None
     if site_id:
@@ -542,9 +550,8 @@ def _cmd_announce(args: argparse.Namespace) -> int:
             return 1
         if not 1 <= int(port) <= 65535:
             print(
-                "announce: pass --port <UDP_PORT> (or set device.discovery_controller_port). "
-                "On the Protect console, find unifi-protect's UDP discovery port with: "
-                "ss -ulpn | grep unifi-protect",
+                f"announce: --port <UDP_PORT> required for site {site_id} "
+                "(on the site console: ss -ulpn | grep unifi-protect)",
                 file=sys.stderr,
             )
             return 1

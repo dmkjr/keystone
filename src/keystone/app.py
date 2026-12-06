@@ -153,13 +153,16 @@ class KeystoneRuntime:
         return cameras
 
     def _sites_status(self) -> list[dict[str, Any]]:
-        # Seed view only: console topology stays behind the authorized
-        # GET api/sites read (x-token), never in the unauthenticated page seed.
+        # Panel fields in the seed; console topology (hosts/IPs/CIDRs) stays
+        # behind the x-token on GET api/sites. When web.allowed_clients is
+        # unset, any LAN client can read this seed, so keep topology out.
         return [
             {
                 "id": site.id,
                 "enabled": site.enabled,
+                "controller_host": site.controller_host,
                 "mask_prefix": site.mask_prefix,
+                "aliases": list(site.aliases),
             }
             for site in self.config.sites.values()
         ]

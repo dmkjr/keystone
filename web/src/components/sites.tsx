@@ -69,7 +69,7 @@ export function Sites({ sites, canWrite, onToggle }: {
                     <TableCell className="hidden text-[13px] lg:table-cell">
                       {String(site.mask_prefix ?? "") || "—"}
                     </TableCell>
-                    <TableCell className="hidden text-[13px] text-muted-foreground lg:table-cell" title={`Console IPs: ${joinList(site.controller_ips)} · Trusted peers: ${joinList(site.trusted_peers)}`}>
+                    <TableCell className="hidden text-[13px] text-muted-foreground lg:table-cell" title={`Aliases: ${joinList(site.aliases)}`}>
                       {joinList(site.aliases)}
                     </TableCell>
                     <TableCell className="pr-4 text-right">

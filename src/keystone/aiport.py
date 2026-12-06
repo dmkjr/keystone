@@ -1179,6 +1179,17 @@ class AiPortService:
             if site_id:
                 if self.store.site_adopted(site_id):
                     return web.json_response({"error": "Already adopted"}, status=409)
+                # One AI Port serves a single avclient WSS: the first active
+                # adoption wins; a second site would be recorded but never
+                # connected, so reject it instead of going silently dark.
+                primary_pending = bool(
+                    (self.store.state.get("management") or {}).get("token")
+                ) and not self.store.adopted
+                if primary_pending or self.store.any_site_ready():
+                    return web.json_response(
+                        {"error": "AI Port serves one site console (multi-console joining is for the AI Key)"},
+                        status=409,
+                    )
                 if not site_hosts_match(
                     hosts,
                     controller_host=site.controller_host,

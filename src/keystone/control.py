@@ -654,13 +654,16 @@ class ControlService:
             "x-mode": "0",
             "x-adopted": "true" if self.store.adopted else "false",
         }
-        token = (self.store.state.get("management") or {}).get("token")
-        if token and not self.store.adopted:
-            headers["x-token"] = str(token)
         if site_id:
+            # Site sockets never carry the primary console's pending token:
+            # x-token comes solely from this site's own management state.
             site_mgmt = self.store.site_management(site_id) or {}
             if site_mgmt.get("token") and not self.store.site_adopted(site_id):
                 headers["x-token"] = str(site_mgmt["token"])
+        else:
+            token = (self.store.state.get("management") or {}).get("token")
+            if token and not self.store.adopted:
+                headers["x-token"] = str(token)
         return headers
 
     async def start(self) -> None:

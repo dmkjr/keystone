@@ -557,6 +557,10 @@ class Config:
         for site in self.sites.values():
             if not site.id:
                 raise ValueError("sites: each entry needs a non-empty site id")
+            if site.id != site.id.strip().lower() or not re.fullmatch(r"[a-z0-9._-]{1,64}", site.id):
+                raise ValueError(
+                    f"sites: site id {site.id!r} must be 1-64 chars of lowercase letters, digits, '.', '_', '-'"
+                )
             if not site.controller_host:
                 raise ValueError(f"sites.{site.id}: controller_host is required")
             try:
@@ -987,6 +991,8 @@ def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
         else:
             site = SiteConfig(id=key)
             for name, value in entry.items():
+                if name == "id":
+                    continue  # the dict key is authoritative; entry.id is ignored
                 if not hasattr(site, name):
                     raise ValueError(f"sites.{key}: unknown key {name!r}")
                 if value is None:

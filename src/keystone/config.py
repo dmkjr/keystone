@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,8 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+LOG = logging.getLogger(__name__)
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -1125,6 +1128,12 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
     return _parse_sites(mapping)
 
 
+_CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint")
+# Console-addressing fields an overlay must not change for a site whose
+# credentials come from config.yaml: the key would follow the new host.
+_ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases")
+
+
 def merge_site_mappings(
     base: dict[str, Any], overlay: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1132,8 +1141,13 @@ def merge_site_mappings(
 
     config.yaml defines the sites an operator wrote by hand; sites.json holds what
     the dashboard last saved. Neither may erase the other: a site that exists only
-    in config.yaml must survive a dashboard PUT, and a site disabled in the
+    in config.yaml must survive a dashboard PUT, and a site that is disabled in the
     dashboard must still be disabled after a restart.
+
+    A site whose credentials live in config.yaml keeps its console address from
+    config.yaml too. An older dashboard client wrote whole entries into the
+    overlay, so a stale sites.json may carry a different controller_host; merging
+    that would send the config.yaml API key to a host the file never named.
     """
     merged: dict[str, dict[str, Any]] = {}
     for site_id, entry in base.items():
@@ -1143,8 +1157,40 @@ def merge_site_mappings(
         if not isinstance(entry, dict):
             continue
         key = str(site_id).strip().lower()
-        merged.setdefault(key, {}).update(entry)
+        target = merged.setdefault(key, {})
+        patch = dict(entry)
+        if any(target.get(f) for f in _CREDENTIAL_FIELDS):
+            for field in _ADDRESS_FIELDS:
+                patch.pop(field, None)
+        for field in _CREDENTIAL_FIELDS:
+            # Credentials only ever come from the config file.
+            patch.pop(field, None)
+        target.update(patch)
     return merged
+
+
+def sanitize_sites_overlay(
+    base: dict[str, Any], overlay: dict[str, Any]
+) -> dict[str, Any]:
+    """Strip fields from a stored overlay that would contradict config.yaml.
+
+    Returns the overlay as it should be persisted: no credentials (they belong in
+    config.yaml) and no console address for a site whose credentials come from the
+    file.
+    """
+    cleaned: dict[str, Any] = {}
+    for site_id, entry in overlay.items():
+        if not isinstance(entry, dict):
+            continue
+        key = str(site_id).strip().lower()
+        kept = {k: v for k, v in entry.items() if k not in _CREDENTIAL_FIELDS}
+        base_entry = base.get(key) if isinstance(base, dict) else None
+        if isinstance(base_entry, dict) and any(base_entry.get(f) for f in _CREDENTIAL_FIELDS):
+            for field in _ADDRESS_FIELDS:
+                kept.pop(field, None)
+        if kept:
+            cleaned[key] = kept
+    return cleaned
 
 
 def _apply_sites_overlay(cfg: Config) -> None:
@@ -1152,7 +1198,21 @@ def _apply_sites_overlay(cfg: Config) -> None:
     overlay = read_sites_overlay(cfg.state_dir)
     if not overlay:
         return
-    merged = merge_site_mappings(cfg.sites_file_mapping, overlay)
+    # A sites.json written by an older whole-map client can carry credentials and
+    # a console address that contradict config.yaml. Clean it once so the bad
+    # state does not survive on disk.
+    cleaned = sanitize_sites_overlay(cfg.sites_file_mapping, overlay)
+    if cleaned != overlay:
+        try:
+            write_sites_overlay(cfg.state_dir, cleaned)
+            LOG.warning(
+                "Sanitised %s: removed per-site credentials or a console address "
+                "that contradicted config.yaml",
+                sites_overlay_path(cfg.state_dir),
+            )
+        except OSError:
+            LOG.warning("Could not rewrite %s after sanitising", sites_overlay_path(cfg.state_dir))
+    merged = merge_site_mappings(cfg.sites_file_mapping, cleaned)
     cfg.sites = sites_from_mapping(merged)
 
 

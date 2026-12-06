@@ -123,7 +123,8 @@ def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -
 def _pin_slug(host: str) -> str:
     """Filesystem-safe, collision-resistant host component for pin filenames."""
     raw = str(host or "").strip().lower()
-    if raw.startswith("[") and "]" in raw:
+    bracketed = raw.startswith("[") and "]" in raw
+    if bracketed:
         raw = raw[1:raw.index("]")]  # [v6]:port
     elif raw.count(":") == 1:
         raw = raw.split(":")[0]  # v4:port or host:port
@@ -132,9 +133,12 @@ def _pin_slug(host: str) -> str:
     slug = "".join(c if c.isalnum() or c in ".-" else "_" for c in raw).strip("._-")
     if not slug:
         return "unknown"
-    # Long names would overflow the 255-byte filename limit once suffixed.
-    if len(slug) > 64:
-        slug = slug[:48] + "-" + hashlib.sha256(slug.encode("utf-8")).hexdigest()[:12]
+    # Mapping ":" to "_" makes fd00::10 and the literal hostname fd00__10 collide,
+    # so a host that carried colons gets its digest appended. Long names would
+    # overflow the 255-byte filename limit once suffixed, hence the truncation.
+    if ":" in raw or len(slug) > 64:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        slug = slug[:48] + "-" + digest
     return slug
 
 

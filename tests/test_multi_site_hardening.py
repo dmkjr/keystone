@@ -758,9 +758,12 @@ def test_ipv6_consoles_get_independent_pins(tmp_path):
 
     # A bare IPv6 address must not be truncated at the first colon.
     assert _pin_slug("fd00::10") != _pin_slug("fd00::20")
-    assert _pin_slug("fd00::10") == "fd00__10"
+    # A colon-bearing host gets its digest appended so it cannot collide with a
+    # look-alike hostname such as fd00__10.
+    assert _pin_slug("fd00::10").startswith("fd00__10-")
+    assert _pin_slug("fd00__10") == "fd00__10"
     # Bracketed v6-with-port still drops the port.
-    assert _pin_slug("[fd00::10]:7444") == "fd00__10"
+    assert _pin_slug("[fd00::10]:7444") == _pin_slug("fd00::10")
     # v4/hostname with a port still drops it.
     assert _pin_slug("10.0.5.1:7444") == "10.0.5.1"
 
@@ -896,3 +899,132 @@ async def test_toggle_patches_only_its_site(tmp_path):
     # The other site is untouched and still enabled.
     assert overlay["beta"]["enabled"] is True
     assert overlay["beta"]["controller_host"] == "10.0.6.1"
+
+
+# ============================================================ round 10 (3 findings)
+
+
+# --- 1. a toggle carrying the admin token actually persists
+
+
+async def test_toggle_with_token_persists(tmp_path):
+    from keystone.config import read_sites_overlay, write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.5.1")}
+    write_sites_overlay(
+        cfg.state_dir, {"acme": {"controller_host": "10.0.5.1", "enabled": True}}
+    )
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"enabled": False}}}
+    )
+    assert (await handler(req)).status == 200
+    assert read_sites_overlay(cfg.state_dir)["acme"]["enabled"] is False
+
+    # Without the token the same toggle is refused outright.
+    bare = _sites_req("PUT", "/api/sites")
+    bare.json = lambda: asyncio.sleep(0, result={"sites": {"acme": {"enabled": True}}})  # type: ignore[method-assign]
+    with pytest.raises(web.HTTPUnauthorized):
+        await handler(bare)
+    assert read_sites_overlay(cfg.state_dir)["acme"]["enabled"] is False
+
+
+# --- 2. a stale overlay cannot repoint a config.yaml site's console
+
+
+def test_stale_overlay_cannot_repoint_credentialed_site(tmp_path):
+    from keystone.config import merge_site_mappings, sanitize_sites_overlay
+
+    base = {
+        "acme": {
+            "controller_host": "10.0.5.1",
+            "controller_ips": ["10.0.5.1"],
+            "api_key": "FILE-KEY",
+            "media_fingerprint": "ff" * 32,
+        }
+    }
+    # What the old whole-map client could leave behind.
+    stale = {
+        "acme": {
+            "controller_host": "10.9.9.9",
+            "controller_ips": ["10.9.9.9"],
+            "aliases": ["attacker"],
+            "api_key": "LEAKED",
+            "enabled": False,
+        }
+    }
+
+    merged = merge_site_mappings(base, stale)
+    assert merged["acme"]["controller_host"] == "10.0.5.1", "address must come from config.yaml"
+    assert merged["acme"]["controller_ips"] == ["10.0.5.1"]
+    assert "aliases" not in merged["acme"]
+    assert merged["acme"]["api_key"] == "FILE-KEY", "overlay must not inject a key"
+    assert merged["acme"]["enabled"] is False, "the toggle still applies"
+
+    cleaned = sanitize_sites_overlay(base, stale)
+    assert "api_key" not in cleaned["acme"]
+    assert "controller_host" not in cleaned["acme"]
+    assert cleaned["acme"]["enabled"] is False
+
+
+def test_sanitized_overlay_is_rewritten_on_load(tmp_path):
+    from keystone.config import read_sites_overlay, write_sites_overlay
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "controller": {"host": "192.0.2.10"},
+                "state_dir": str(tmp_path / "state"),
+                "sites": {
+                    "acme": {
+                        "controller_host": "10.0.5.1",
+                        "api_key": "FILE-KEY",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_sites_overlay(
+        tmp_path / "state",
+        {"acme": {"controller_host": "10.9.9.9", "api_key": "LEAKED", "enabled": False}},
+    )
+
+    cfg = load_config(config_path, use_env=False)
+    assert cfg.sites["acme"].controller_host == "10.0.5.1"
+    assert cfg.sites["acme"].api_key == "FILE-KEY"
+
+    # The bad fields are gone from disk, not merely masked at load time.
+    on_disk = read_sites_overlay(tmp_path / "state")
+    assert "api_key" not in on_disk["acme"]
+    assert "controller_host" not in on_disk["acme"]
+    assert on_disk["acme"]["enabled"] is False
+
+
+# --- 3. a bare IPv6 host cannot collide with a look-alike hostname
+
+
+def test_pin_slug_ipv6_cannot_collide_with_hostname(tmp_path):
+    from keystone.tls import _pin_slug, load_or_pin_fingerprint
+
+    v6 = _pin_slug("fd00::10")
+    lookalike = _pin_slug("fd00__10")
+    assert v6 != lookalike, "fd00::10 and fd00__10 must not share one pin"
+
+    a, pem_a = load_or_pin_fingerprint(
+        tmp_path, "media", "fd00::10", 7444, configured_fingerprint="aa" * 32
+    )
+    b, pem_b = load_or_pin_fingerprint(
+        tmp_path, "media", "fd00__10", 7444, configured_fingerprint="bb" * 32
+    )
+    assert pem_a != pem_b
+    assert load_or_pin_fingerprint(tmp_path, "media", "fd00::10", 7444)[0] == "aa" * 32
+    assert load_or_pin_fingerprint(tmp_path, "media", "fd00__10", 7444)[0] == "bb" * 32

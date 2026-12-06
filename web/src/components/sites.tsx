@@ -14,10 +14,12 @@ function joinList(values: unknown[] | undefined): string {
 }
 
 
-export function Sites({ sites, canWrite, onToggle }: {
+export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: {
   sites: Site[]
   canWrite: boolean
   onToggle: (id: string, enabled: boolean) => Promise<boolean>
+  adminToken: string
+  onTokenChange: (token: string) => void
 }) {
   return (
     <section id="sites" className="scroll-mt-28">
@@ -100,10 +102,30 @@ export function Sites({ sites, canWrite, onToggle }: {
           </Table>
         </div>
       )}
+      <div className={cn("mt-3 flex flex-wrap items-center gap-2")}>
+        <label className="text-xs text-muted-foreground" htmlFor="site-admin-token">
+          Admin token
+        </label>
+        <input
+          id="site-admin-token"
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={adminToken}
+          onChange={(event) => onTokenChange(event.target.value)}
+          placeholder="web.admin_token"
+          className="h-7 w-48 rounded-md border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        />
+        <span className="text-xs text-muted-foreground">
+          {adminToken
+            ? "Required for site edits; stored in this browser only."
+            : "Set web.admin_token on the server, then paste it here to enable site edits."}
+        </span>
+      </div>
       {sites.some((s) => s.enabled === false) && (
-        <p className={cn("mt-3 text-xs text-muted-foreground")}>
-          Disabled sites keep their configuration and can be re-enabled from this dashboard once
-          controller.api_key is set; the edit itself is a single PUT to api/sites.
+        <p className={cn("mt-2 text-xs text-muted-foreground")}>
+          Disabled sites keep their configuration and can be re-enabled from this dashboard. The
+          edit is a single PUT to api/sites.
         </p>
       )}
     </section>

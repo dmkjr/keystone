@@ -429,14 +429,24 @@ def create_status_app(
     def _sites_write_allowed_from(request: web.Request) -> bool:
         """Site topology reads/writes require loopback or TLS.
 
-        A same-host plain-HTTP reverse proxy appears as 127.0.0.1, so a request
-        carrying X-Forwarded-For/Forwarded is treated as remote unless it arrived
-        over TLS: run the proxy on HTTPS, or bind Keystone to loopback and reach it
-        through an SSH tunnel instead of a proxy.
+        A same-host plain-HTTP reverse proxy appears as 127.0.0.1, so any request
+        carrying a proxy marker header is treated as remote unless it arrived over
+        TLS: HTTPS is required behind a proxy, or bind Keystone to loopback and
+        reach it through an SSH tunnel instead.
         """
         if request.secure:
             return True
-        if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+        if any(
+            request.headers.get(h)
+            for h in (
+                "X-Forwarded-For",
+                "Forwarded",
+                "X-Real-IP",
+                "Via",
+                "X-Forwarded-Proto",
+                "X-Forwarded-Host",
+            )
+        ):
             return False
         peer = normalize_ip(request.remote or "")
         return peer in {"127.0.0.1", "::1"}
@@ -474,6 +484,18 @@ def create_status_app(
                         text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
                         "configure it in config.yaml"
                     )
+            # A site defined in config.yaml carries its credentials from there.
+            # Repointing it at a different console through the dashboard would
+            # send that key (and its pin) to a host the browser chose.
+            file_entry = config.sites_file_mapping.get(str(site_id).strip().lower()) or {}
+            if file_entry.get("api_key") or file_entry.get("api_fingerprint"):
+                for field in ("controller_host", "controller_ips", "aliases"):
+                    if field in entry and entry[field] != file_entry.get(field):
+                        raise web.HTTPBadRequest(
+                            text=f"sites.{site_id}.{field} cannot be changed from the dashboard "
+                            "while this site's credentials come from config.yaml; edit "
+                            "config.yaml instead"
+                        )
             merged[str(site_id)] = entry
         candidate = Config()
         _merge_dict(candidate, {"sites": merged})

@@ -532,8 +532,14 @@ async def test_worker_uses_a_pinned_session_per_site(tmp_path):
     cfg.controller.host = "192.0.2.10"
     cfg.controller.media_port = 7444
     cfg.sites = {
-        "acme": SiteConfig(id="acme", controller_host="10.0.5.1", api_fingerprint="aa" * 32),
-        "beta": SiteConfig(id="beta", controller_host="10.0.6.1", api_fingerprint="bb" * 32),
+        "acme": SiteConfig(
+            id="acme", controller_host="10.0.5.1",
+            api_fingerprint="aa" * 32, media_fingerprint="aa" * 32,
+        ),
+        "beta": SiteConfig(
+            id="beta", controller_host="10.0.6.1",
+            api_fingerprint="bb" * 32, media_fingerprint="bb" * 32,
+        ),
     }
 
     stub = object.__new__(worker_mod.WorkerService)
@@ -558,3 +564,180 @@ async def test_worker_uses_a_pinned_session_per_site(tmp_path):
         for session in list(stub._site_sessions.values()):
             await session.close()
         await primary.close()
+
+
+# ============================================================ round 8 (5 findings)
+
+
+# --- 1. site media pinning honours auto_pin_tls and fails closed
+
+
+async def test_site_media_session_fails_closed_when_autopin_off(tmp_path):
+    import ssl as ssl_mod
+
+    from keystone import worker as worker_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "192.0.2.10"
+    cfg.controller.media_port = 7444
+    cfg.controller.auto_pin_tls = False
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.5.1")}
+
+    stub = object.__new__(worker_mod.WorkerService)
+    stub.config = cfg
+    stub.client_ssl_context = ssl_mod.create_default_context()
+    stub.media_fingerprint = "cc" * 32
+    stub._site_sessions = {}
+    stub._session = worker_mod.aiohttp.ClientSession()
+
+    try:
+        # No pin on disk, auto-pin disabled: must refuse, not silently trust.
+        with pytest.raises(ValueError):
+            await stub._session_for("acme")
+        assert stub._site_sessions == {}
+    finally:
+        await stub._session.close()
+
+
+# --- 2. site media pin uses the media cert, not the 443 api fingerprint
+
+
+async def test_site_media_session_uses_media_fingerprint_not_api(tmp_path, monkeypatch):
+    import ssl as ssl_mod
+
+    from keystone import tls as tls_mod
+    from keystone import worker as worker_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "192.0.2.10"
+    cfg.controller.media_port = 7444
+    cfg.sites = {
+        "acme": SiteConfig(
+            id="acme",
+            controller_host="10.0.5.1",
+            api_fingerprint="aa" * 32,      # the 443 cert
+            media_fingerprint="bb" * 32,    # the 7442/7444 cert
+        )
+    }
+
+    stub = object.__new__(worker_mod.WorkerService)
+    stub.config = cfg
+    stub.client_ssl_context = ssl_mod.create_default_context()
+    stub.media_fingerprint = "cc" * 32
+    stub._site_sessions = {}
+    stub._session = worker_mod.aiohttp.ClientSession()
+
+    seen = {}
+    real = tls_mod.load_or_pin_fingerprint
+
+    def spy(state_dir, channel, host, port, *, configured_fingerprint="", auto_pin=True):
+        seen["channel"] = channel
+        seen["configured"] = configured_fingerprint
+        seen["port"] = port
+        return real(state_dir, channel, host, port,
+                    configured_fingerprint=configured_fingerprint, auto_pin=auto_pin)
+
+    monkeypatch.setattr(worker_mod, "load_or_pin_fingerprint", spy)
+
+    try:
+        await stub._session_for("acme")
+        assert seen["channel"] == "media"
+        assert seen["port"] == cfg.controller.media_port
+        assert seen["configured"] == "bb" * 32, "media session must use media_fingerprint"
+        assert seen["configured"] != "aa" * 32, "must not reuse the 443 api fingerprint"
+    finally:
+        for s in stub._site_sessions.values():
+            await s.close()
+        await stub._session.close()
+
+
+# --- 3. pin files are per host, so two sites do not share one pin
+
+
+def test_pin_files_are_per_host(tmp_path):
+    from keystone.tls import load_or_pin_fingerprint
+
+    a, pem_a = load_or_pin_fingerprint(
+        tmp_path, "media", "10.0.5.1", 7444, configured_fingerprint="aa" * 32
+    )
+    b, pem_b = load_or_pin_fingerprint(
+        tmp_path, "media", "10.0.6.1", 7444, configured_fingerprint="bb" * 32
+    )
+    assert a == "aa" * 32 and b == "bb" * 32
+    assert pem_a != pem_b, "each host needs its own pin/pem file"
+
+    # Site B must not read site A's pin back.
+    again_b, _ = load_or_pin_fingerprint(tmp_path, "media", "10.0.6.1", 7444)
+    assert again_b == "bb" * 32
+    again_a, _ = load_or_pin_fingerprint(tmp_path, "media", "10.0.5.1", 7444)
+    assert again_a == "aa" * 32
+
+
+def test_legacy_hostless_pin_is_adopted(tmp_path):
+    """An existing install must not re-TOFU on upgrade."""
+    from keystone.tls import load_or_pin_fingerprint
+
+    (tmp_path / "controller-media.sha256").write_text("dd" * 32 + "\n", encoding="ascii")
+    got, _ = load_or_pin_fingerprint(tmp_path, "media", "192.0.2.10", 7444, auto_pin=False)
+    assert got == "dd" * 32
+    assert (tmp_path / "controller-media-192.0.2.10.sha256").is_file()
+
+
+# --- 4. a config.yaml site's key cannot be repointed at a new host
+
+
+async def test_put_cannot_repoint_site_that_owns_credentials(tmp_path):
+    from keystone.config import write_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    cfg.sites_file_mapping = {
+        "acme": {"controller_host": "10.0.5.1", "api_key": "FILE-KEY"}
+    }
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.5.1", api_key="FILE-KEY")}
+    write_sites_overlay(cfg.state_dir, {})
+
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"controller_host": "10.9.9.9"}}}
+    )
+    with pytest.raises(web.HTTPBadRequest) as err:
+        await handler(req)
+    assert "controller_host" in str(err.value.text)
+
+    # Renaming it to the same host is fine (e.g. toggling enabled).
+    ok_req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    ok_req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0, result={"sites": {"acme": {"controller_host": "10.0.5.1", "enabled": False}}}
+    )
+    assert (await handler(ok_req)).status == 200
+
+
+# --- 5. every common proxy marker counts, not just X-Forwarded-For/Forwarded
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["X-Real-IP", "Via", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Forwarded-For", "Forwarded"],
+)
+async def test_all_proxy_markers_block_loopback_trust(tmp_path, header):
+    cfg = _sites_cfg(tmp_path, controller_ips=["10.0.5.1"])
+    app = _sites_app(cfg)
+    get_handler = _route_handler(app, "GET", "/api/sites")
+    put_handler = _route_handler(app, "PUT", "/api/sites")
+
+    resp = await get_handler(
+        _sites_req("GET", "/api/sites", token="ADMIN-TOKEN", extra_headers={header: "203.0.113.9"})
+    )
+    assert "controller_ips" not in (resp.text or "")
+
+    with pytest.raises(web.HTTPForbidden):
+        await put_handler(
+            _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN", extra_headers={header: "x"})
+        )

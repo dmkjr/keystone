@@ -2981,18 +2981,20 @@ class WorkerService:
         if site is None:
             raise ValueError(f"Refusing media fetch for unknown site: {site_id!r}")
         host = site.controller_host or self.config.controller.host
-        fingerprint = site.api_fingerprint
-        if not fingerprint:
-            # No configured pin: trust-on-first-use the site's media certificate,
-            # exactly as the camera-name poller does for that site.
-            fingerprint, _ = await asyncio.to_thread(
-                load_or_pin_fingerprint,
-                self.config.state_dir,
-                "media",
-                normalize_console_host(host),
-                self.config.controller.media_port,
-                auto_pin=True,
-            )
+        # Media is served on controller.media_port (7444) with the console's
+        # Protect cert — NOT the UniFi OS 443 cert that api_fingerprint pins.
+        # Using the 443 pin here rejects every media fetch on a correct site.
+        fingerprint, _ = await asyncio.to_thread(
+            load_or_pin_fingerprint,
+            self.config.state_dir,
+            "media",
+            normalize_console_host(host),
+            self.config.controller.media_port,
+            configured_fingerprint=site.media_fingerprint,
+            # Honour the operator setting: with auto_pin_tls off and no pin
+            # configured, fail closed instead of silently trusting a cert.
+            auto_pin=self.config.controller.auto_pin_tls,
+        )
         session = aiohttp.ClientSession(
             connector=PinnedTCPConnector(
                 ssl_context=self.client_ssl_context,

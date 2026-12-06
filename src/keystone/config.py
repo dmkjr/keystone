@@ -87,6 +87,10 @@ class SiteConfig:
     attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
     api_key: str = field(default="", repr=False)  # this console's own integration API key
     api_fingerprint: str = ""  # this console's UniFi OS HTTPS (443) fingerprint
+    # The console's Protect control/media (7442/7444) certificate — a DIFFERENT
+    # cert from the UniFi OS 443 one above. Empty means trust-on-first-use,
+    # which still honours controller.auto_pin_tls.
+    media_fingerprint: str = ""
 
 
 @dataclass

@@ -35,6 +35,7 @@ device:
 #     enabled: true              # Toggle from the dashboard only when web.admin_token is set (sitesWritable)
 #     api_key: ""                # THIS console's own Protect integration key — never the primary's; a site without one is not polled
 #     api_fingerprint: ""        # THIS console's UniFi OS HTTPS (443) fingerprint (TOFU-pinned when empty)
+#     media_fingerprint: ""      # THIS console's Protect control/media (7442/7444) cert — a DIFFERENT cert from 443
 #     attach_mac: ""             # Optional: AI Key MAC to announce to this site (keystone announce --site acme)
 #     attach_aiport_mac: ""      # Optional: AI Port MAC to announce to this site
 # Discovery multicast never crosses NAT: run `keystone announce --site <id>` once per site,

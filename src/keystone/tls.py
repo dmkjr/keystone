@@ -120,6 +120,22 @@ def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -
             return der
 
 
+def _pin_slug(host: str) -> str:
+    """Filesystem-safe, collision-resistant host component for pin filenames."""
+    raw = str(host or "").strip().lower()
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1:raw.index("]")]
+    else:
+        raw = raw.split(":")[0]
+    slug = "".join(c if c.isalnum() or c in ".-" else "_" for c in raw).strip("._-")
+    if not slug:
+        return "unknown"
+    # Long names would overflow the 255-byte filename limit once suffixed.
+    if len(slug) > 64:
+        slug = slug[:48] + "-" + hashlib.sha256(slug.encode("utf-8")).hexdigest()[:12]
+    return slug
+
+
 def load_or_pin_fingerprint(
     state_dir: Path,
     channel: str,
@@ -135,8 +151,14 @@ def load_or_pin_fingerprint(
     (7442/7444) vs. search (7443). Each channel pins its leaf cert independently.
     """
     state_dir.mkdir(parents=True, exist_ok=True)
-    pin_file = state_dir / f"controller-{channel}.sha256"
-    pem_file = state_dir / f"controller-{channel}.pem"
+    # Key the pin by channel AND host: in one state_dir every joined site would
+    # otherwise share a single "media"/"api" pin, so site A's TOFU pin would be
+    # applied to site B and reject its perfectly valid certificate.
+    safe_host = _pin_slug(host)
+    pin_file = state_dir / f"controller-{channel}-{safe_host}.sha256"
+    pem_file = state_dir / f"controller-{channel}-{safe_host}.pem"
+    legacy_pin = state_dir / f"controller-{channel}.sha256"
+    legacy_pem = state_dir / f"controller-{channel}.pem"
 
     if configured_fingerprint:
         expected = normalize_fingerprint(configured_fingerprint)
@@ -145,6 +167,15 @@ def load_or_pin_fingerprint(
 
     if pin_file.is_file():
         expected = normalize_fingerprint(pin_file.read_text(encoding="ascii"))
+        return expected, pem_file
+
+    if legacy_pin.is_file():
+        # Pre-existing install: the host-less file was written for the primary
+        # console. Adopt it rather than forcing a re-TOFU on upgrade.
+        expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
+        pin_file.write_text(expected + "\n", encoding="ascii")
+        if legacy_pem.is_file():
+            pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
         return expected, pem_file
 
     if not auto_pin:

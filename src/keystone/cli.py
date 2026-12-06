@@ -88,7 +88,7 @@ def _cmd_trust(args: argparse.Namespace) -> int:
                 )
                 return 1
         if args.pin:
-            load_or_pin_fingerprint(
+            _pinned, pin_path = load_or_pin_fingerprint(
                 cfg.state_dir,
                 channel,
                 cfg.controller.host,
@@ -96,7 +96,7 @@ def _cmd_trust(args: argparse.Namespace) -> int:
                 configured_fingerprint=fp,
                 auto_pin=True,
             )
-            print(f"  -> pinned to {cfg.state_dir}/controller-{channel}.sha256")
+            print(f"  -> pinned to {pin_path}")
     return 0
 
 

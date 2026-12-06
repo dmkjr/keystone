@@ -272,6 +272,10 @@ class ControlService:
 
     def _control_url_for(self, site_id: str | None) -> str:
         site = self.config.sites.get(site_id) if site_id else None
+        if site_id and site is None:
+            # Guarded by callers (_site_connect only runs configured sites);
+            # a silent fallback to the primary host would cross consoles.
+            raise ValueError(f"unknown site id for control URL: {site_id!r}")
         host = (site.controller_host if site and site.controller_host else self.config.controller.host)
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -781,7 +785,15 @@ class ControlService:
 
     async def _run_site_connections(self) -> None:
         """Run one persistent control connection per adopted site concurrently."""
-        tasks = [asyncio.create_task(self._site_connect(sid)) for sid in self.store.active_site_ids()]
+        live = [sid for sid in self.store.active_site_ids() if sid in self.config.sites]
+        for sid in self.store.active_site_ids():
+            if sid not in self.config.sites:
+                LOG.warning(
+                    "Site %s is adopted in state but not configured in sites.*; "
+                    "no control socket until it is (restart or PUT api/sites)",
+                    sid,
+                )
+        tasks = [asyncio.create_task(self._site_connect(sid)) for sid in live]
         try:
             if not tasks:
                 return
@@ -796,7 +808,11 @@ class ControlService:
 
     async def _site_connect(self, site_id: str) -> None:
         backoff = 1.0
-        while not self._stopping and site_id in self.store.active_site_ids():
+        while (
+            not self._stopping
+            and site_id in self.store.active_site_ids()
+            and site_id in self.config.sites
+        ):
             failed = False
             try:
                 interrupted = await self._run_until_wake_site(self._connect_once(site_id), site_id)

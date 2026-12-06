@@ -15,6 +15,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -28,7 +29,7 @@ from typing import Any
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from .auth import normalize_ip
+from .auth import AuthRateLimiter, normalize_ip
 from .brand import APP_NAME
 from .config import Config, _merge_dict, read_sites_overlay, sites_from_mapping, write_sites_overlay
 from .history import HistoryStore
@@ -373,26 +374,36 @@ def create_status_app(
         return [merged[k] for k in sorted(merged)]
 
     async def api_sites(request: web.Request) -> web.Response:
-        full = bool(
-            config is not None
-            and config.controller.api_key
-            and hmac.compare_digest(
-                str(request.headers.get("x-token") or "").strip(),
-                config.controller.api_key,
-            )
-        )
+        full = await _sites_token_ok(request)
         return web.json_response(
             {"sites": _sites_snapshot(full=full)},
             headers={"Cache-Control": "no-store"},
         )
 
     sites_write_lock = asyncio.Lock()
+    sites_token_limiter = AuthRateLimiter()
+
+    async def _sites_token_ok(request: web.Request) -> bool:
+        """Rate-limited x-token check shared by GET(full)/PUT /api/sites."""
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            raise web.HTTPUnauthorized(
+                text="Too many site token attempts",
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        expected = (config.controller.api_key if config else "") or ""
+        got = str(request.headers.get("x-token") or "").strip()
+        ok = bool(expected) and hmac.compare_digest(got, expected)
+        if ok:
+            sites_token_limiter.record_success(request.remote)
+        else:
+            sites_token_limiter.record_failure(request.remote)
+        return ok
 
     async def api_sites_write(request: web.Request) -> web.Response:
         if config is None or not config.controller.api_key:
             raise web.HTTPServiceUnavailable(text="Set controller.api_key to allow dashboard site edits")
-        token = str(request.headers.get("x-token") or "").strip()
-        if not hmac.compare_digest(token, config.controller.api_key):
+        if not await _sites_token_ok(request):
             raise web.HTTPUnauthorized(text="Missing or incorrect dashboard write token")
         try:
             payload = await request.json()

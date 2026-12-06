@@ -486,9 +486,13 @@ class ControlService:
 
     async def _http_adopt(self, request: web.Request) -> web.Response:
         controller = self.config.controller
-        controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
         site_hint = _site_from_path(request.path)
         site_match = await self._match_site(request.remote, site_hint) if site_hint else None
+        controller_ips = (
+            set()
+            if site_hint
+            else await asyncio.to_thread(resolve_controller_ips, controller.host)
+        )
         if site_match is None and site_hint is None and not is_controller_peer(
             request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
         ):

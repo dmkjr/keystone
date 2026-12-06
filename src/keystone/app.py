@@ -12,7 +12,7 @@ from aiohttp import web
 from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
 from .brand import APP_NAME, APP_VERSION
-from .config import Config, normalize_camera_id
+from .config import Config, normalize_camera_id, normalize_console_host
 from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
@@ -115,12 +115,14 @@ class KeystoneRuntime:
         self._protect_camera_display_names: dict[str, str] = {}
 
     def _mask_for_camera(self, camera: dict) -> str:
-        poll_host = camera.get("_poll_host", "")
+        poll_host = normalize_console_host(str(camera.get("_poll_host") or ""))
         if not poll_host:
             return ""
         for site in self.config.sites.values():
-            if site.enabled and site.mask_prefix and poll_host in (site.controller_host, *site.aliases):
-                return site.mask_prefix
+            if site.enabled and site.mask_prefix:
+                hosts = (site.controller_host, *site.aliases)
+                if poll_host in {normalize_console_host(h) for h in hosts if h}:
+                    return site.mask_prefix
         return ""
 
     def _update_camera_names(self, cameras: Any) -> None:
@@ -153,16 +155,14 @@ class KeystoneRuntime:
         return cameras
 
     def _sites_status(self) -> list[dict[str, Any]]:
-        # Panel fields in the seed; console topology (hosts/IPs/CIDRs) stays
-        # behind the x-token on GET api/sites. When web.allowed_clients is
-        # unset, any LAN client can read this seed, so keep topology out.
+        # Seed view mirrors the non-full GET api/sites keep-list exactly
+        # (id/enabled/mask_prefix). Console topology and aliases stay behind
+        # the x-token full read so seed and snapshot can never diverge.
         return [
             {
                 "id": site.id,
                 "enabled": site.enabled,
-                "controller_host": site.controller_host,
                 "mask_prefix": site.mask_prefix,
-                "aliases": list(site.aliases),
             }
             for site in self.config.sites.values()
         ]

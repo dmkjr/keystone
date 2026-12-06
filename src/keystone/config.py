@@ -51,6 +51,22 @@ def normalize_camera_id(camera_id: str) -> str:
     return camera_id.replace(":", "").replace("-", "").strip().upper()
 
 
+def normalize_console_host(raw: str) -> str:
+    """Canonical bare host for a console alias (unwraps [host] and [ip]:port forms).
+
+    Used consistently by poll targets, _poll_host stamps and mask matching so a
+    bracketed IPv6-style controller_host works end to end.
+    """
+    host = raw.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "]" in host:  # [::1]:7442 — keep only the host part
+        host = host.split("]", 1)[0]
+    elif ":" in host and host.count(":") == 1:  # hostname:port (not bare IPv6)
+        host = host.split(":", 1)[0]
+    return host.strip("[]").strip().lower()
+
+
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 

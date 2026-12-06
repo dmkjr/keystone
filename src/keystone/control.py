@@ -794,6 +794,7 @@ class ControlService:
     async def _site_connect(self, site_id: str) -> None:
         backoff = 1.0
         while not self._stopping and site_id in self.store.active_site_ids():
+            failed = False
             try:
                 interrupted = await self._run_until_wake_site(self._connect_once(site_id), site_id)
                 if interrupted:
@@ -802,11 +803,10 @@ class ControlService:
                         await ws.close()
                     backoff = 1.0
                     continue
-                backoff = 1.0
-                continue
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                failed = True
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(
                     "Control WSS for site %s failed (%s); retrying in %.0fs",
@@ -814,9 +814,13 @@ class ControlService:
                     self.last_error,
                     backoff,
                 )
-                await asyncio.sleep(backoff)
+            # Normal completion (e.g. console closed 1000/1001) throttles like
+            # _run_loop too, so a cleanly-closing console never drives an
+            # unthrottled reconnect loop.
+            await asyncio.sleep(backoff)
+            if failed:
                 backoff = min(30.0, backoff * 2)
-                continue
+            continue
 
     async def _run_until_wake(self, coro: Coroutine[Any, Any, None]) -> bool:
         """Run a control-socket attempt until it exits or ``_wake`` signals an adoption change."""

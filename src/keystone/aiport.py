@@ -79,6 +79,7 @@ from .config import (
     CameraContextConfig,
     Config,
     normalize_camera_id,
+    normalize_console_host,
 )
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
@@ -130,13 +131,14 @@ def _site_mask_for_camera(config: Config, camera: dict) -> str:
     own tunnel host (its controller_host or an alias), so the poll source
     identifies which site's cameras need label namespacing.
     """
-    poll_host = camera.get("_poll_host", "")
+    poll_host = normalize_console_host(str(camera.get("_poll_host") or ""))
     if not poll_host:
         return ""
     for site in config.sites.values():
         if not site.enabled or not site.mask_prefix:
             continue
-        if poll_host in (site.controller_host, *site.aliases):
+        hosts = (site.controller_host, *site.aliases)
+        if poll_host in {normalize_console_host(h) for h in hosts if h}:
             return site.mask_prefix
     return ""
 
@@ -194,13 +196,13 @@ async def poll_protect_camera_names(
     its tunnel host), stamping each camera with its poll source host so per-site
     label masking (sites.*.mask_prefix) can namespace joined-site cameras.
     """
-    hosts: list[str] = [config.controller.host.strip("[]")]
+    hosts: list[str] = [normalize_console_host(config.controller.host)]
     seen = set(hosts)
     for site in config.sites.values():
         if not site.enabled or not site.controller_host:
             continue
-        host = site.controller_host.strip("[]")
-        if host not in seen:
+        host = normalize_console_host(site.controller_host)
+        if host and host not in seen:
             hosts.append(host)
             seen.add(host)
     fingerprints: dict[str, aiohttp.Fingerprint] = {}

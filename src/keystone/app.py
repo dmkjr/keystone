@@ -175,10 +175,11 @@ class KeystoneRuntime:
                 {
                     "id": site.id,
                     "enabled": site.enabled,
-                    "controllerHost": site.controller_host,
-                    "maskPrefix": site.mask_prefix,
+                    "controller_host": site.controller_host,
+                    "mask_prefix": site.mask_prefix,
                     "aliases": list(site.aliases),
-                    "controllerIps": list(site.controller_ips),
+                    "controller_ips": list(site.controller_ips),
+                    "trusted_peers": list(site.trusted_peers),
                 }
                 for site in self.config.sites.values()
             ],

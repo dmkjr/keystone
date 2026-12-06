@@ -59,6 +59,9 @@ class SiteConfig:
     trusted_peers: list[str] = field(default_factory=list)  # adoption-source CIDRs (e.g. VPN egress)
     enabled: bool = True
     mask_prefix: str = ""  # label namespace for this site's cameras (e.g. "Acme")
+    aliases: list[str] = field(default_factory=list)  # console host aliases (tunnel DNS names)
+    attach_mac: str = ""  # AI Key MAC to announce for this site
+    attach_aiport_mac: str = ""  # AI Port MAC to announce for this site
     aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[]
     attach_mac: str = ""  # AI Key MAC to announce site-side (keystone-attach)
     attach_aiport_mac: str = ""  # AI Port MAC to announce site-side

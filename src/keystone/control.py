@@ -247,6 +247,9 @@ class ControlService:
         self._auth_limiter = AuthRateLimiter()
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._site_wakes: dict[str, asyncio.Event] = {}
+        self._site_ws: dict[str, aiohttp.ClientWebSocketResponse] = {}
+        self._site_connected: dict[str, bool] = {}
         self._time_sync_id: str | None = None
         self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
@@ -597,6 +600,7 @@ class ControlService:
                     token=token,
                     hosts=[f"{site.controller_host}:{self.config.controller.control_port}"],
                 )
+                self._wake_site(site_id)
             else:
                 self.store.state["management"] = {
                     "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
@@ -608,12 +612,14 @@ class ControlService:
             self.store.save()
             self.last_error = None
             self._adoption_generation += 1
-            self._wake.set()
             ws_to_close = self._ws
+            site_ws_to_close = self._site_ws.get(site_id) if site_id else None
             LOG.info("Accepted Protect adoption request from %s; connecting control socket", request.remote)
 
         if ws_to_close is not None and not ws_to_close.closed:
             await ws_to_close.close()
+        if site_ws_to_close is not None and not site_ws_to_close.closed:
+            await site_ws_to_close.close()
         return web.json_response({"status": "ok"})
 
     def _ws_headers(self, site_id: str | None = None) -> dict[str, str]:
@@ -659,6 +665,7 @@ class ControlService:
         async with self._lock:
             self._state_epoch += 1
         self._wake.set()
+        self._wake_all_sites()
         if self._task is not None:
             self._task.cancel()
             await join_cancelled_task(self._task)
@@ -675,6 +682,7 @@ class ControlService:
                 LOG.exception("Adoption callback failed during shutdown")
             self._adoption_task = None
         await self._cancel_pending_pg_sync()
+        await self._drop_site_sockets()
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -696,6 +704,99 @@ class ControlService:
             except Exception:
                 LOG.exception("PostgreSQL retry task failed during cancellation")
 
+    def _wake_all_sites(self) -> None:
+        for sid in list(self._site_wakes):
+            self._site_wakes[sid].set()
+
+    def _wake_site(self, site_id: str) -> None:
+        self._site_wakes.setdefault(site_id, asyncio.Event()).set()
+
+    async def _wait_site_wake(self, site_id: str) -> None:
+        await self._site_wakes.setdefault(site_id, asyncio.Event()).wait()
+        self._site_wakes[site_id].clear()
+
+    async def _run_until_wake_site(self, coro, site_id: str) -> bool:
+        """Same as _run_until_wake but waits on the per-site wake flag."""
+        task = asyncio.create_task(coro)
+        wake_task = asyncio.create_task(self._wait_site_wake(site_id))
+        try:
+            done, _ = await asyncio.wait({task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+            if wake_task in done:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                return True
+            wake_task.cancel()
+            await asyncio.gather(wake_task, return_exceptions=True)
+            task.result()
+            return False
+        except BaseException:
+            for pending in (task, wake_task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, wake_task, return_exceptions=True)
+            raise
+
+    async def _drop_site_socket(self, site_id: str) -> None:
+        ws = self._site_ws.pop(site_id, None)
+        if ws is not None and not ws.closed:
+            try:
+                await ws.close()
+            except Exception:
+                LOG.debug("Error closing site control socket", exc_info=True)
+
+    async def _drop_site_sockets(self) -> None:
+        for ws in list(self._site_ws.values()):
+            try:
+                if not ws.closed:
+                    await ws.close()
+            except Exception:
+                LOG.debug("Error closing site control socket", exc_info=True)
+        self._site_ws = {}
+        self._site_connected = {}
+
+    async def _run_site_connections(self) -> None:
+        """Run one persistent control connection per adopted site concurrently."""
+        tasks = [asyncio.create_task(self._site_connect(sid)) for sid in self.store.active_site_ids()]
+        try:
+            if not tasks:
+                return
+            wake_task = asyncio.create_task(self._wake.wait())
+            await asyncio.wait({wake_task, *tasks}, return_when=asyncio.FIRST_COMPLETED)
+            wake_task.cancel()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(wake_task, *tasks, return_exceptions=True)
+        finally:
+            await self._drop_site_sockets()
+
+    async def _site_connect(self, site_id: str) -> None:
+        backoff = 1.0
+        while not self._stopping and site_id in self.store.active_site_ids():
+            try:
+                interrupted = await self._run_until_wake_site(self._connect_once(site_id), site_id)
+                if interrupted:
+                    ws = self._site_ws.get(site_id)
+                    if ws is not None and not ws.closed:
+                        await ws.close()
+                    backoff = 1.0
+                    continue
+                backoff = 1.0
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                LOG.warning(
+                    "Control WSS for site %s failed (%s); retrying in %.0fs",
+                    site_id,
+                    self.last_error,
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
+                continue
+
     async def _run_until_wake(self, coro: Coroutine[Any, Any, None]) -> bool:
         """Run a control-socket attempt until it exits or ``_wake`` signals an adoption change."""
         task = asyncio.create_task(coro)
@@ -708,6 +809,7 @@ class ControlService:
             if wake_task in done:
                 if not task.done():
                     task.cancel()
+                    await self._drop_site_sockets()
                 (res,) = await asyncio.gather(task, return_exceptions=True)
                 if isinstance(res, BaseException) and not isinstance(
                     res, (asyncio.CancelledError, Exception)
@@ -753,7 +855,18 @@ class ControlService:
                 backoff = 1.0
                 continue
             try:
-                interrupted = await self._run_until_wake(self._connect_once())
+                active_sites = self.store.active_site_ids()
+                if self.store.adopted:
+                    interrupted = await self._run_until_wake(self._connect_once())
+                elif active_sites:
+                    interrupted = await self._run_site_connections()
+                    if interrupted:
+                        await self._drop_site_sockets()
+                        self._reannounce = False
+                        backoff = 1.0
+                        continue
+                else:
+                    interrupted = await self._run_until_wake(self._connect_once(None))
                 if interrupted:
                     self._reannounce = False
                     backoff = 1.0
@@ -782,18 +895,16 @@ class ControlService:
             except TimeoutError:
                 pass
 
-    async def _connect_once(self) -> None:
+    async def _connect_once(self, site_id: str | None = None) -> None:
         assert self._session is not None
         async with self._lock:
-            active_sites = self.store.active_site_ids()
-            connect_site = active_sites[0] if not self.store.adopted and active_sites else None
-            headers = self._ws_headers(connect_site)
+            headers = self._ws_headers(site_id)
             self._pending_token = headers.get("x-token")
             generation = self._adoption_generation
             epoch = self._state_epoch
 
         profile = self.config.controller.control_profile
-        ws_target = self._control_url_for(connect_site)
+        ws_target = self._control_url_for(site_id)
         handlers: set[asyncio.Task[None]] = set()
         try:
             ws = await asyncio.wait_for(
@@ -837,6 +948,10 @@ class ControlService:
                 if generation != self._adoption_generation or epoch != self._state_epoch:
                     superseded = True
                 else:
+                    if site_id is not None:
+                        self._site_ws[site_id] = ws
+                    if site_id is not None:
+                        self._site_connected[site_id] = True
                     self._ws = ws
                     self.connected = True
                     self.last_error = None
@@ -893,9 +1008,14 @@ class ControlService:
                     if handlers:
                         await asyncio.gather(*handlers, return_exceptions=True)
                 finally:
-                    if self._ws is ws:
-                        self._ws = None
-                    self.connected = False
+                    if site_id is None:
+                        if self._ws is ws:
+                            self._ws = None
+                        self.connected = False
+                    else:
+                        if self._site_ws.get(site_id) is ws:
+                            self._site_ws.pop(site_id, None)
+                        self._site_connected[site_id] = False
 
     async def _handle_message(
         self, ws: aiohttp.ClientWebSocketResponse, msg: Any, epoch: int, generation: int

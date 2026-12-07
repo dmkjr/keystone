@@ -255,7 +255,7 @@ class ControlService:
         self._site_wakes: dict[str, asyncio.Event] = {}
         self._site_ws: dict[str, aiohttp.ClientWebSocketResponse] = {}
         self._site_connected: dict[str, bool] = {}
-        self._site_sessions: dict[str, aiohttp.ClientSession] = {}
+        self._site_sessions: dict[tuple[str, str], aiohttp.ClientSession] = {}
         self._time_sync_id: str | None = None
         self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
@@ -854,20 +854,27 @@ class ControlService:
             if self._session is None:
                 raise RuntimeError("control session not started")
             return self._session
-        cached = self._site_sessions.get(site_id)
-        if cached is not None and not cached.closed:
-            return cached
         site = self.config.sites.get(site_id)
         if site is None:
             raise ValueError(f"Refusing control socket for unknown site: {site_id!r}")
-        host = site.controller_host or self.config.controller.host
+        host = normalize_console_host(site.controller_host or self.config.controller.host)
+        # Protect can serve different certificates on control (7442) vs media
+        # (7444): pin the control socket with the control fingerprint when the
+        # operator supplied one, else fall back to the media fingerprint.
+        configured = site.control_fingerprint or site.media_fingerprint
+        # Key the session cache by (host, fingerprint), not bare site id: a
+        # site repointed at a different console must not reuse the old pin.
+        cache_key = (host, configured)
+        cached = self._site_sessions.get(cache_key)
+        if cached is not None and not cached.closed:
+            return cached
         fingerprint, _ = await asyncio.to_thread(
             load_or_pin_fingerprint,
             self.config.state_dir,
             "control",
-            normalize_console_host(host),
+            host,
             self.config.controller.control_port,
-            configured_fingerprint=site.media_fingerprint,
+            configured_fingerprint=configured,
             # Honour the operator setting: with auto_pin_tls off and no pin
             # configured, fail closed instead of silently trusting a cert.
             auto_pin=self.config.controller.auto_pin_tls,
@@ -881,7 +888,7 @@ class ControlService:
             ),
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
         )
-        self._site_sessions[site_id] = session
+        self._site_sessions[cache_key] = session
         return session
 
     async def _site_connect(self, site_id: str) -> None:

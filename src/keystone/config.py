@@ -99,6 +99,10 @@ class SiteConfig:
     # cert from the UniFi OS 443 one above. Empty means trust-on-first-use,
     # which still honours controller.auto_pin_tls.
     media_fingerprint: str = ""
+    # Optional distinct pin for the Protect control socket (7442). Protect can
+    # serve different certificates on control (7442) vs media (7444); when set,
+    # this is the value the control socket pins instead of media_fingerprint.
+    control_fingerprint: str = ""
 
 
 @dataclass
@@ -629,6 +633,18 @@ class Config:
                 )
             if not site.controller_host:
                 raise ValueError(f"sites.{site.id}: controller_host is required")
+            # A site whose normalized host equals the primary's would share the
+            # primary's control pin file and overwrite it with its own
+            # configured_fingerprint (load_or_pin_fingerprint writes the pin
+            # for every host it serves). Refuse at validation.
+            if normalize_console_host(site.controller_host) == normalize_console_host(
+                self.controller.host
+            ):
+                raise ValueError(
+                    f"sites.{site.id}: controller_host {site.controller_host!r} resolves to the "
+                    "primary controller host; a site must point at a different console so it "
+                    "keeps its own control pin"
+                )
             try:
                 site.trusted_peers = normalize_trusted_peers(site.trusted_peers)
             except ValueError as exc:

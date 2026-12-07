@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from pathlib import Path
 
 import pytest
 import yaml
@@ -751,7 +752,7 @@ async def test_second_site_with_different_cert_connects(tmp_path):
             await asyncio.sleep(0.02)
         # The site socket rode its own pinned session, not the primary's.
         assert svc._site_sessions, "site control needs its own session"
-        assert svc._session is not svc._site_sessions["beta"]
+        assert all(s is not svc._session for s in svc._site_sessions.values())
     finally:
         await svc.stop()
         await runner_a.cleanup()
@@ -1323,3 +1324,197 @@ def test_put_guard_uses_the_same_field_tuples_as_the_merge():
     assert "for secret in CREDENTIAL_FIELDS" in source
     assert "for field in ADDRESS_FIELDS" in source
     assert '"controller_ips", "aliases", "trusted_peers"' not in source
+
+
+# --- round 16 (captain security consult, three lows in _session_for_site) ---
+
+
+def test_site_host_equal_to_primary_rejected():
+    """LOW 1: a site whose normalized controller_host equals controller.host
+    must not be accepted — it would overwrite the primary's control pin file."""
+    cfg = Config(state_dir=Path("/tmp/x"))
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = 7442
+    cfg.sites = {"dup": SiteConfig(id="dup", controller_host="127.0.0.1")}
+    with pytest.raises(ValueError, match="primary"):
+        cfg.validate_sites()
+
+
+def test_site_host_equal_to_primary_rejected_bracketed_alias():
+    """LOW 1: the [ip]:port alias form must normalize to the same host and be rejected."""
+    cfg = Config(state_dir=Path("/tmp/x"))
+    cfg.controller.host = "127.0.0.1"
+    cfg.sites = {"dup": SiteConfig(id="dup", controller_host="[127.0.0.1]:7442")}
+    with pytest.raises(ValueError, match="primary"):
+        cfg.validate_sites()
+
+
+def test_site_control_fingerprint_field_exists_and_overrides_media():
+    """LOW 2: Site gains an optional control_fingerprint (7442 cert); when set
+    it is used for the control socket instead of media_fingerprint (7444)."""
+    cfg = Config(state_dir=Path("/tmp/x"))
+    cfg.sites = {"a": SiteConfig(id="a", controller_host="10.0.0.2")}
+    assert cfg.sites["a"].control_fingerprint == ""
+    cfg.sites["a"].control_fingerprint = "ab" * 32
+    assert cfg.sites["a"].control_fingerprint == "ab" * 32
+
+
+async def test_session_for_site_uses_control_fingerprint_when_set(tmp_path, monkeypatch):
+    """LOW 2: _session_for_site pins site.control_fingerprint, not media."""
+    from keystone import control as control_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = 7442
+    cfg.sites = {
+        "acme": SiteConfig(
+            id="acme",
+            controller_host="10.0.0.2",
+            media_fingerprint="11" * 32,
+            control_fingerprint="22" * 32,
+        ),
+    }
+    stub = object.__new__(control_mod.ControlService)
+    stub.config = cfg
+    stub.client_ssl_context = None
+    stub._site_sessions = {}
+    stub._session = None
+
+    calls = []
+
+    def fake_load(state_dir, channel, host, port, **kw):
+        calls.append(kw.get("configured_fingerprint"))
+        return "22" * 32, tmp_path / "pin"
+
+    monkeypatch.setattr(control_mod, "load_or_pin_fingerprint", fake_load)
+    session = await stub._session_for_site("acme")
+    assert calls == ["22" * 32], f"expected control_fingerprint, got {calls}"
+    await session.close()
+
+    # With only media_fingerprint set, the media value is used (fallback).
+    cfg.sites["acme"].control_fingerprint = ""
+    stub._site_sessions = {}
+    calls.clear()
+    session = await stub._session_for_site("acme")
+    assert calls == ["11" * 32], f"expected media_fingerprint fallback, got {calls}"
+    await session.close()
+
+
+async def test_session_cache_keyed_by_host_and_fingerprint(tmp_path, monkeypatch):
+    """LOW 3: a repointed controller_host must not reuse the old pinned session;
+    the cache is keyed by (host, fingerprint), not bare site id."""
+    from keystone import control as control_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = 7442
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.0.2", media_fingerprint="33" * 32)}
+
+    stub = object.__new__(control_mod.ControlService)
+    stub.config = cfg
+    stub.client_ssl_context = None
+    stub._site_sessions = {}
+    stub._session = None
+
+    monkeypatch.setattr(
+        control_mod,
+        "load_or_pin_fingerprint",
+        lambda *a, **kw: ("33" * 32, tmp_path / "pin"),
+    )
+    # First call: host 10.0.0.2
+    s1 = await stub._session_for_site("acme")
+    assert ("10.0.0.2", "33" * 32) in stub._site_sessions or any(
+        k[0] == "10.0.0.2" for k in stub._site_sessions
+    ), f"cache keyed by host: {list(stub._site_sessions)}"
+
+    # Repoint the site at a different console
+    cfg.sites["acme"].controller_host = "10.0.0.3"
+    s2 = await stub._session_for_site("acme")
+    assert s2 is not s1, "repointed host must get a fresh session"
+    assert len(stub._site_sessions) == 2
+
+    # Same host again: reuses the cached session
+    s3 = await stub._session_for_site("acme")
+    assert s3 is s2, "same (host, fingerprint) must reuse the cached session"
+
+
+async def test_wrong_fingerprint_fails_closed(tmp_path):
+    """LOW 2 negative: a configured control_fingerprint that does NOT match the
+    console's certificate must fail closed (pin mismatch), not trust the cert."""
+
+
+    from keystone.control import ControlService, DeviceStateStore
+    from keystone.tls import (
+        build_client_ssl_context,
+        build_server_ssl_context,
+        ensure_device_certificate,
+    )
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("ucp4",))
+        await ws.prepare(request)
+        async for _ in ws:
+            pass
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", ws_handler)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    cert, key = ensure_device_certificate(tmp_path / "consoleX", "02aabbccddeeff", "::1")
+    await web.TCPSite(runner, "::1", 0, ssl_context=build_server_ssl_context(cert, key)).start()
+    port = runner.addresses[0][1]
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = port
+    cfg.controller.control_profile = "device-service"
+    cfg.controller.auto_pin_tls = False
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.resolve_defaults()
+
+    store = DeviceStateStore(cfg.state_dir)
+    store.set_site_adopted("xsite", token="t", hosts=["::1:0"])
+    cfg.sites = {
+        "xsite": SiteConfig(
+            id="xsite",
+            controller_host="::1",
+            control_fingerprint="ff" * 32,  # WRONG fingerprint for this console
+        ),
+    }
+    store.save()
+
+    client_ssl = build_client_ssl_context(
+        *ensure_device_certificate(cfg.state_dir, store.mac, "127.0.0.1")
+    )
+
+    async def noop_job(_job):
+        return {"ok": True}
+
+    svc = ControlService(
+        cfg,
+        store,
+        client_ssl_context=client_ssl,
+        expected_fingerprint="ee" * 32,
+        job_handler=noop_job,
+        queue_status=lambda: {"queued": 0, "active": 0},
+    )
+    await svc.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while True:
+            if svc.last_error and "mismatch" in str(svc.last_error):
+                return  # failed closed as required
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail(
+                    "wrong control_fingerprint must fail closed; "
+                    f"last_error={svc.last_error!r}"
+                )
+            await asyncio.sleep(0.02)
+    finally:
+        await svc.stop()
+        await runner.cleanup()

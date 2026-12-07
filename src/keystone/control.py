@@ -37,11 +37,12 @@ from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
     Config,
     generate_unicast_mac,
+    normalize_console_host,
     normalize_mac,
 )
 from .homebrew import resolve_tool
 from .macos_metrics import memory_percent
-from .tls import PinnedTCPConnector
+from .tls import PinnedTCPConnector, load_or_pin_fingerprint
 from .ucp4 import (
     MAX_RECORD_BYTES,
     UCP4Error,
@@ -254,6 +255,7 @@ class ControlService:
         self._site_wakes: dict[str, asyncio.Event] = {}
         self._site_ws: dict[str, aiohttp.ClientWebSocketResponse] = {}
         self._site_connected: dict[str, bool] = {}
+        self._site_sessions: dict[str, aiohttp.ClientSession] = {}
         self._time_sync_id: str | None = None
         self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
@@ -746,6 +748,10 @@ class ControlService:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        for session in list(self._site_sessions.values()):
+            if not session.closed:
+                await session.close()
+        self._site_sessions.clear()
         self.connected = False
 
     async def _cancel_pending_pg_sync(self) -> None:
@@ -834,6 +840,49 @@ class ControlService:
             await asyncio.gather(wake_task, *tasks, return_exceptions=True)
         finally:
             await self._drop_site_sockets()
+
+    async def _session_for_site(self, site_id: str | None) -> aiohttp.ClientSession:
+        """Return the control session pinned to the console that owns this socket.
+
+        Each joined site console presents its OWN control certificate, so a
+        site socket driven through the primary's pinned connector fails closed
+        forever. Mirrors WorkerService._session_for: one session per site,
+        keyed by that site's control/media (7442/7444) certificate, selected
+        by site id. Never adopts the primary console's legacy host-less pin.
+        """
+        if site_id is None:
+            if self._session is None:
+                raise RuntimeError("control session not started")
+            return self._session
+        cached = self._site_sessions.get(site_id)
+        if cached is not None and not cached.closed:
+            return cached
+        site = self.config.sites.get(site_id)
+        if site is None:
+            raise ValueError(f"Refusing control socket for unknown site: {site_id!r}")
+        host = site.controller_host or self.config.controller.host
+        fingerprint, _ = await asyncio.to_thread(
+            load_or_pin_fingerprint,
+            self.config.state_dir,
+            "control",
+            normalize_console_host(host),
+            self.config.controller.control_port,
+            configured_fingerprint=site.media_fingerprint,
+            # Honour the operator setting: with auto_pin_tls off and no pin
+            # configured, fail closed instead of silently trusting a cert.
+            auto_pin=self.config.controller.auto_pin_tls,
+            # Never adopt the primary console's legacy host-less pin here.
+            adopt_legacy=False,
+        )
+        session = aiohttp.ClientSession(
+            connector=PinnedTCPConnector(
+                ssl_context=self.client_ssl_context,
+                expected_fingerprint=fingerprint,
+            ),
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+        )
+        self._site_sessions[site_id] = session
+        return session
 
     async def _site_connect(self, site_id: str) -> None:
         backoff = 1.0
@@ -970,6 +1019,9 @@ class ControlService:
 
     async def _connect_once(self, site_id: str | None = None) -> None:
         assert self._session is not None
+        # Site sockets ride the site's OWN pinned session (that console's
+        # certificate); only the primary console uses self._session.
+        session = await self._session_for_site(site_id)
         async with self._lock:
             headers = self._ws_headers(site_id)
             self._pending_token = headers.get("x-token")
@@ -981,7 +1033,7 @@ class ControlService:
         handlers: set[asyncio.Task[None]] = set()
         try:
             ws = await asyncio.wait_for(
-                self._session.ws_connect(
+                session.ws_connect(
                     ws_target,
                     protocols=("ucp4",),
                     headers=headers,

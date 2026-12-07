@@ -566,6 +566,88 @@ async def test_worker_uses_a_pinned_session_per_site(tmp_path):
         await primary.close()
 
 
+async def test_control_uses_a_pinned_session_per_site(tmp_path):
+    # Security finding (medium): joined-site control sockets validated against
+    # the PRIMARY console's control fingerprint, so a site console with its
+    # own certificate could never connect. Control must mirror the worker's
+    # per-site pinned sessions.
+    import ssl as ssl_mod
+
+    from keystone import control as control_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = 7442
+    cfg.sites = {
+        "acme": SiteConfig(
+            id="acme", controller_host="127.0.0.2",
+            api_fingerprint="aa" * 32, media_fingerprint="aa" * 32,
+        ),
+        "beta": SiteConfig(
+            id="beta", controller_host="127.0.0.3",
+            api_fingerprint="bb" * 32, media_fingerprint="bb" * 32,
+        ),
+    }
+
+    stub = object.__new__(control_mod.ControlService)
+    stub.config = cfg
+    stub.client_ssl_context = ssl_mod.create_default_context()
+    stub.expected_fingerprint = "cc" * 32
+    stub._site_sessions = {}
+    primary = control_mod.aiohttp.ClientSession()
+    stub._session = primary
+
+    try:
+        acme = await stub._session_for_site("acme")
+        beta = await stub._session_for_site("beta")
+        assert acme is not beta, "each site needs its own pinned control connector"
+        assert acme is not primary
+        assert await stub._session_for_site("acme") is acme, "sessions are cached per site"
+        assert await stub._session_for_site(None) is primary
+
+        # Each site connector pins THAT console's own certificate, not the
+        # primary's ("cc" * 32).
+        assert acme._connector._expected_fp == "aa" * 32
+        assert beta._connector._expected_fp == "bb" * 32
+
+        with pytest.raises(ValueError):
+            await stub._session_for_site("ghost")
+    finally:
+        for session in list(stub._site_sessions.values()):
+            await session.close()
+        await primary.close()
+
+
+async def test_site_control_session_fails_closed_when_autopin_off(tmp_path):
+    import ssl as ssl_mod
+
+    from keystone import control as control_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = 7442
+    cfg.controller.auto_pin_tls = False
+    cfg.sites = {
+        "acme": SiteConfig(id="acme", controller_host="127.0.0.2"),
+    }
+
+    stub = object.__new__(control_mod.ControlService)
+    stub.config = cfg
+    stub.client_ssl_context = ssl_mod.create_default_context()
+    stub.expected_fingerprint = "cc" * 32
+    stub._site_sessions = {}
+    stub._session = control_mod.aiohttp.ClientSession()
+
+    try:
+        with pytest.raises(ValueError):
+            await stub._session_for_site("acme")
+        assert stub._site_sessions == {}, "a failed pin must not leave a session behind"
+    finally:
+        await stub._session.close()
+
+
 # ============================================================ round 8 (5 findings)
 
 

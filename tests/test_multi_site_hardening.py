@@ -1599,3 +1599,44 @@ async def test_put_sites_rejects_site_pointing_at_live_primary_host(tmp_path):
     with pytest.raises(web.HTTPBadRequest) as excinfo:
         await handler(req)
     assert "primary" in str(excinfo.value.text).lower()
+
+# --- round 18b (captain consult at a3c3d4f): worker media session cache has
+# the same bare-site-id flaw control.py just fixed.
+
+async def test_worker_session_cache_keyed_by_host_and_fingerprint(tmp_path, monkeypatch):
+    """LOW: WorkerService._session_for keyed its media session cache by bare
+    site id, so a site repointed at a different console kept the old host's
+    pin until restart. Key it by (host, fingerprint) like control.py."""
+    from keystone import worker as worker_mod
+
+    cfg = Config()
+    cfg.state_dir = tmp_path / "state"
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.media_port = 7444
+    cfg.sites = {"acme": SiteConfig(id="acme", controller_host="10.0.0.2", media_fingerprint="44" * 32)}
+
+    stub = object.__new__(worker_mod.WorkerService)
+    stub.config = cfg
+    stub.client_ssl_context = None
+    stub._site_sessions = {}
+    stub._session = None
+
+    monkeypatch.setattr(
+        worker_mod,
+        "load_or_pin_fingerprint",
+        lambda *a, **kw: ("44" * 32, tmp_path / "pin"),
+    )
+    s1 = await stub._session_for("acme")
+    assert any(k[0] == "10.0.0.2" for k in stub._site_sessions), (
+        f"worker cache must be keyed by host: {list(stub._site_sessions)}"
+    )
+
+    cfg.sites["acme"].controller_host = "10.0.0.3"
+    s2 = await stub._session_for("acme")
+    assert s2 is not s1, "repointed host must get a fresh media session"
+    assert len(stub._site_sessions) == 2
+
+    s3 = await stub._session_for("acme")
+    assert s3 is s2, "same (host, fingerprint) must reuse the cached session"
+    for s in (s1, s2):
+        await s.close()

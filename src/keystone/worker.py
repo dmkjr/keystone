@@ -1548,7 +1548,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
-        self._site_sessions: dict[str, aiohttp.ClientSession] = {}
+        self._site_sessions: dict[tuple[str, str], aiohttp.ClientSession] = {}
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
@@ -3056,13 +3056,16 @@ class WorkerService:
             if self._session is None:
                 raise RuntimeError("worker session not started")
             return self._session
-        cached = self._site_sessions.get(site_id)
-        if cached is not None and not cached.closed:
-            return cached
         site = self.config.sites.get(site_id)
         if site is None:
             raise ValueError(f"Refusing media fetch for unknown site: {site_id!r}")
-        host = site.controller_host or self.config.controller.host
+        host = normalize_console_host(site.controller_host or self.config.controller.host)
+        # Key the session cache by (host, fingerprint), not bare site id: a
+        # site repointed at a different console must not reuse the old pin.
+        cache_key = (host, site.media_fingerprint)
+        cached = self._site_sessions.get(cache_key)
+        if cached is not None and not cached.closed:
+            return cached
         # Media is served on controller.media_port (7444) with the console's
         # Protect cert — NOT the UniFi OS 443 cert that api_fingerprint pins.
         # Using the 443 pin here rejects every media fetch on a correct site.
@@ -3070,7 +3073,7 @@ class WorkerService:
             load_or_pin_fingerprint,
             self.config.state_dir,
             "media",
-            normalize_console_host(host),
+            host,
             self.config.controller.media_port,
             configured_fingerprint=site.media_fingerprint,
             # Honour the operator setting: with auto_pin_tls off and no pin
@@ -3086,7 +3089,7 @@ class WorkerService:
             ),
             timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
         )
-        self._site_sessions[site_id] = session
+        self._site_sessions[cache_key] = session
         return session
 
     async def stop(self) -> None:

@@ -648,6 +648,116 @@ async def test_site_control_session_fails_closed_when_autopin_off(tmp_path):
         await stub._session.close()
 
 
+# --- functional regression (captain round 13): a second site whose console
+# presents a DIFFERENT certificate must actually CONNECT. The pre-fix suite
+# passed only because every mock console shared one cert, so the single
+# primary-pinned connector never visibly broke a site.
+
+async def test_second_site_with_different_cert_connects(tmp_path):
+    import ssl as ssl_mod
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    from keystone.control import ControlService, DeviceStateStore
+    from keystone.tls import (
+        build_client_ssl_context,
+        build_server_ssl_context,
+        cert_fingerprint_sha256,
+        ensure_device_certificate,
+    )
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("ucp4",))
+        await ws.prepare(request)
+        # Drain without answering: connected state flips right after the
+        # handshake, so an answer-less console is enough for this test.
+        async for _ in ws:
+            pass
+        return ws
+
+    async def _serve(bind: str, ssl_ctx: ssl_mod.SSLContext) -> tuple[web.AppRunner, int]:
+        app = web.Application()
+        app.router.add_get("/", ws_handler)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, bind, 0, ssl_context=ssl_ctx).start()
+        return runner, runner.addresses[0][1]
+
+    def _fp(cert_path) -> str:
+        der = x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(
+            serialization.Encoding.DER
+        )
+        return cert_fingerprint_sha256(der)
+
+    # Two consoles, two DISTINCT certificates, on two loopback names that
+    # normalize to DIFFERENT pin slugs (127.0.0.1 vs ::1).
+    a_cert, a_key = ensure_device_certificate(tmp_path / "consoleA", "021122334455", "127.0.0.1")
+    b_cert, b_key = ensure_device_certificate(tmp_path / "consoleB", "029988776655", "::1")
+    a_fp, b_fp = _fp(a_cert), _fp(b_cert)
+    assert a_fp != b_fp, "the two consoles must present different certs"
+
+    # Only console B listens where the site points; console A exists only to
+    # supply a DIFFERENT fingerprint for the primary's (unused) control pin,
+    # proving the site socket is not validated against the primary's cert.
+    runner_a, _a_port = await _serve("127.0.0.1", build_server_ssl_context(a_cert, a_key))
+    runner_b, b_port = await _serve("::1", build_server_ssl_context(b_cert, b_key))
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = b_port
+    cfg.controller.control_profile = "device-service"
+    cfg.controller.auto_pin_tls = True
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.resolve_defaults()
+
+    # Site console is reached by its own alias ::1 (distinct pin slug from
+    # the primary's 127.0.0.1) on the shared control port, presenting cert B.
+    cfg.sites = {
+        "beta": SiteConfig(id="beta", controller_host="::1", media_fingerprint=b_fp),
+    }
+
+    store = DeviceStateStore(cfg.state_dir)
+    # Site-joined only: the run loop drives per-site connections when active
+    # sites exist even without primary adoption.
+    store.set_site_adopted("beta", token="t-beta", hosts=["::1:0"])
+    store.save()
+
+    client_ssl = build_client_ssl_context(
+        *ensure_device_certificate(cfg.state_dir, store.mac, "127.0.0.1")
+    )
+
+    async def noop_job(_job):
+        return {"ok": True}
+
+    svc = ControlService(
+        cfg,
+        store,
+        client_ssl_context=client_ssl,
+        expected_fingerprint=a_fp,
+        job_handler=noop_job,
+        queue_status=lambda: {"queued": 0, "active": 0},
+    )
+    await svc.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while svc.sites_connected().get("beta") is not True:
+            if asyncio.get_running_loop().time() >= deadline:
+                pytest.fail(
+                    "site with a DIFFERENT console certificate never connected "
+                    f"(last_error={svc.last_error!r})"
+                )
+            await asyncio.sleep(0.02)
+        # The site socket rode its own pinned session, not the primary's.
+        assert svc._site_sessions, "site control needs its own session"
+        assert svc._session is not svc._site_sessions["beta"]
+    finally:
+        await svc.stop()
+        await runner_a.cleanup()
+        await runner_b.cleanup()
+
+
 # ============================================================ round 8 (5 findings)
 
 

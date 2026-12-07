@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import time
 import zlib
+from collections import Counter
 
 import pytest
 
@@ -147,6 +148,21 @@ def test_parse_vision_output_variants():
     assert plain.description == "A brown dog walking across the lawn."
 
 
+def test_parse_vision_output_drops_schema_placeholder_tag():
+    # Regression for issue #155: a model that echoes the prompt's own schema example
+    # (`"tags":["lowercase"]`) instead of a real answer must not get "lowercase" saved as a
+    # tag, nor used as the caption through the empty-description fallback.
+    res = parse_vision_output('{"description":"","tags":["lowercase"]}')
+    assert res.tags == []
+    assert res.description == "Motion detected in camera view."
+
+    # A real tag that happens to also be named "lowercase" is just as rare as the placeholder
+    # itself ever being a genuine answer, so it is dropped the same way; other real tags are not.
+    mixed = parse_vision_output('{"description":"","tags":["lowercase","dog"]}')
+    assert mixed.tags == ["dog"]
+    assert mixed.description == "dog"
+
+
 def test_meta_regions_and_mp4_rewrite():
     regions = extract_meta_regions([
         {
@@ -165,6 +181,46 @@ def test_meta_regions_and_mp4_rewrite():
     assert "format=mp4" in rewritten
     assert "start=2000" in rewritten
     assert "end=6000" in rewritten
+
+
+def test_meta_regions_accept_decimal_tracker_ids_and_clip_boundary_rounding():
+    regions = extract_meta_regions([
+        {
+            "ts": 1000,
+            "roi": [
+                {"trackerId": "007", "coord": [-0.5, 20, 1000.5, 200]},
+                {"trackerID": 8, "coord": [999, 999, 1.5, 2]},
+            ],
+        },
+    ])
+    assert regions == [
+        (7, 1000, [0.0, 20.0, 1000.0, 200.0], None, 0.0),
+        (8, 1000, [999.0, 999.0, 1.0, 1.0], None, 0.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tracker", "coord"),
+    [
+        (True, [0, 0, 30, 40]),
+        ("3.5", [0, 0, 30, 40]),
+        (1, [True, 0, 30, 40]),
+        (1, [0, float("nan"), 30, 40]),
+        (1, [0, 0, float("inf"), 40]),
+        (1, [0, 0, 0, 40]),
+        (1, [0, 0, 30, -1]),
+        (1, [1001, 0, 30, 40]),
+        (1, [-1, 0, 0.5, 40]),
+        (1, [-2, 0, 100, 40]),
+        (1, [0, 0, 1002, 40]),
+    ],
+)
+def test_meta_regions_reject_invalid_trackers_and_boxes(tracker, coord):
+    malformed: Counter[str] = Counter()
+    assert not extract_meta_regions([
+        {"ts": 1000, "roi": {"trackerId": tracker, "coord": coord}},
+    ], malformed=malformed)
+    assert malformed == {"tracker_or_coord": 1}
 
 
 def test_time_window_parsing():
@@ -293,6 +349,41 @@ def test_review_hardening_ucp4_config_cli_control(tmp_path):
     assert _filter_attributes_for_object(attrs, "vehicle") == {"vehicle_color": "red", "vehicle_make": "Tesla"}
 
 
+def test_caption_object_types_normalizes_yaml_and_env(tmp_path, monkeypatch):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        'vision:\n  caption_object_types: [" Person ", VEHICLE, "", person, " Package "]\n',
+        encoding="utf-8",
+    )
+    assert load_config(use_env=False).vision.caption_object_types == []
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["person", "vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", " Animal,, PERSON,animal, ")
+    assert load_config(config_file).vision.caption_object_types == ["animal", "person"]
+
+    config_file.write_text('vision:\n  caption_object_types: " Vehicle, package, vehicle "\n', encoding="utf-8")
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", "person, bogus")
+    with pytest.raises(ValueError, match=r"vision\.caption_object_types.*bogus.*person, vehicle, animal, package"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("value", "invalid"),
+    [("[person, bogus]", "bogus"), ("[person, 42]", "42"), ("true", "True")],
+)
+def test_caption_object_types_rejects_invalid_yaml(tmp_path, value, invalid):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"vision:\n  caption_object_types: {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"vision\.caption_object_types.*{invalid}.*person, vehicle, animal, package"):
+        load_config(config_file, use_env=False)
+
+
 def test_camera_hints_and_cross_camera_clip_context(tmp_path):
     from keystone.config import CameraContextConfig, Config, load_config
     from keystone.control import DeviceStateStore
@@ -343,6 +434,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=110_000,
         description="White Tesla sedan exiting through the gate.",
         queries=[("vehicle", tesla_vec)],
+        attributes={"vehicle_color": "white", "vehicle_make": "Tesla", "vehicle_type": "sedan"},
     )
 
     # Same camera never self-references, only gets its own camera layout hint
@@ -358,7 +450,8 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("vehicle", similar_vec)]
     )
     assert "Camera layout: House on left, uphill exit at top." in other_cam_hint
-    assert 'Related sighting on Driveway Gate (25s earlier): "White Tesla sedan exiting through the gate."' in other_cam_hint
+    assert "Related sighting on Driveway Gate (25s earlier): vehicle (vehicle color=white, vehicle make=tesla, vehicle type=sedan)" in other_cam_hint
+    assert "exiting through the gate" not in other_cam_hint
 
     # Different object class (person vs vehicle) is rejected even with high vector similarity
     person_hint = worker._build_context_hint(
@@ -394,6 +487,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         description="Man in dark shirt and shorts arrives at front door.",
         queries=[("person", [0.0, 0.0, 0.72, 0.69])],
         tags=["man", "person", "dark", "shirt"],
+        attributes={"clothing": "black shirt, gray shorts"},
     )
     worker._record_sightings(
         camera_id="cam_front_yard",
@@ -417,9 +511,11 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=340_000,
         queries=[("person", person_vec)],
     )
-    assert "Man in dark shirt and shorts arrives at front door." in kitchen_hint
-    assert "White Tesla" not in kitchen_hint
-    assert "No people or vehicles" not in kitchen_hint
+    assert "Related sighting on cam_doorbell" in kitchen_hint
+    assert ": person (clothing=black shirt, gray shorts)" in kitchen_hint
+    assert "arrives at front door" not in kitchen_hint
+    assert "cam_front_yard" not in kitchen_hint
+    assert "cam_hall" not in kitchen_hint
 
 
 async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
@@ -726,7 +822,10 @@ def test_trigger_object_focus_prompt_and_face_reject_reasons():
     assert "If nobody is visible" in person_hint
     assert build_focus_line(["vehicle"]) == ""
     assert build_focus_line(["person", "vehicle"]) == ""
-    assert "Focus your description on the animal(s)" in build_focus_line(["animal"])
+    animal_hint = build_focus_line(["animal"])
+    assert "Describe the animal(s)" in animal_hint
+    assert "any person with them" in animal_hint
+    assert "ignore stationary background vehicles" in animal_hint
     assert "Focus your description on the package" in build_focus_line(["package"])
 
     # Verify FaceRecognizer aggregates reject_reason counts on FaceEventResult

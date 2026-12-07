@@ -22,6 +22,7 @@ export interface ControlStatus {
   consoleName?: string
   protectVersion?: string
   protectAiSettings?: ProtectAiSettings
+  protectFaceRecognitionUpdatedAtMs?: number | null
   commands?: Record<string, number>
 }
 
@@ -65,6 +66,23 @@ export interface VisionStatus {
   frameLayout?: string
   layout?: string
   protectAiSummary?: boolean
+  /** vision.provider openvino: the built-in caption model. */
+  local?: VisionLocalStatus
+}
+
+export interface VisionLocalStatus {
+  model?: string
+  label?: string
+  state?: string // idle | downloading | loading | ready | failed
+  device?: string | null
+  requestedDevice?: string
+  fallbackReason?: string | null
+  lastError?: string | null
+  loadSeconds?: number | null
+  sizeBytes?: number
+  downloadedBytes?: number
+  repo?: string
+  revision?: string
 }
 
 export interface EmbeddingsStatus {
@@ -338,6 +356,7 @@ export interface FeedEvent {
   packageCount?: number
   indexedObjects?: number
   elapsedMs?: number
+  captionSkipped?: string
   thumbnail?: string
   backend?: string
   [key: string]: unknown

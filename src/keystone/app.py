@@ -10,10 +10,10 @@ from typing import Any
 from aiohttp import web
 
 from .acceleration import acceleration_diagnostics
-from .aiport import AiPortService
+from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
 from .brand import APP_NAME, APP_VERSION
-from .config import Config
-from .control import ControlService, DeviceStateStore
+from .config import Config, normalize_camera_id
+from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
@@ -33,9 +33,11 @@ from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
 from .tls import (
+    PeerCertificateError,
     build_client_ssl_context,
     build_server_ssl_context,
     ensure_device_certificate,
+    format_endpoint,
     load_or_pin_fingerprint,
 )
 from .vlm import VisionClient
@@ -65,7 +67,9 @@ class KeystoneRuntime:
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
         self.vocab = RamTagVocabulary()
         self.vision: VisionClient | None = (
-            vision if vision is not None else (VisionClient(self.config.vision) if ai_key else None)
+            vision
+            if vision is not None
+            else (VisionClient(self.config.vision, acceleration=self.config.acceleration) if ai_key else None)
         )
         accel = self.config.acceleration
         # Before any model loads: may put every model on the CPU after repeated GPU losses.
@@ -106,15 +110,49 @@ class KeystoneRuntime:
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
         self.search: SearchService | None = None
+        self._stopping = False
         self.aiport: AiPortService | None = None
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+        self._camera_names_task: asyncio.Task[None] | None = None
+        self._vision_prepare_task: asyncio.Task[None] | None = None
+        self._protect_camera_names: dict[str, str] = {}
+        self._protect_camera_display_names: dict[str, str] = {}
+
+    def _update_camera_names(self, cameras: Any) -> None:
+        self._protect_camera_names, self._protect_camera_display_names = (
+            parse_protect_camera_names(cameras, self.config.cameras)
+        )
+
+    def _lookup_protect_camera_name(self, camera_id: str) -> str:
+        return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
+
+    def _status_cameras(self) -> dict[str, str]:
+        if self.aiport is not None:
+            attr = "protect_camera_names" if self.config.device.enabled else "paired_protect_camera_names"
+            discovered = getattr(self.aiport, attr, None) or {}
+        else:
+            discovered = self._protect_camera_display_names
+        configured_norms = {
+            normalize_camera_id(cid)
+            for cid, cam in self.config.cameras.items()
+            if cam.name
+        }
+        cameras = {
+            cid: name
+            for cid, name in discovered.items()
+            if name and normalize_camera_id(cid) not in configured_norms
+        }
+        for cid, cam in self.config.cameras.items():
+            if cam.name:
+                cameras[cid] = cam.name
+        return cameras
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
-        vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
+        vision_local = getattr(self.vision, "local", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
@@ -136,6 +174,9 @@ class KeystoneRuntime:
                 "consoleName": console_info.get("consoleName"),
                 "protectVersion": console_info.get("protectVersion"),
                 "protectAiSettings": protect_ai,
+                "protectFaceRecognitionUpdatedAtMs": (
+                    self.control.protect_face_recognition_updated_at_ms if self.control else None
+                ),
                 "commands": dict(self.control.command_counts) if self.control else {},
             },
             "search": {
@@ -154,20 +195,19 @@ class KeystoneRuntime:
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
                 "model": self.config.vision.model if ai_key else "",
-                "baseUrl": self.config.vision.base_url if ai_key else "",
+                "baseUrl": self.config.vision.base_url if ai_key and vision_local is None else "",
                 "frameLayout": self.config.vision.frame_layout,
                 "maxFrames": self.config.vision.max_frames,
-                "ready": ai_key and getattr(self.vision, "enabled", False) and not vision_auth_error,
-                "lastError": vision_auth_error,
+                "ready": ai_key and getattr(self.vision, "ready", False),
+                "lastError": getattr(self.vision, "last_error", None) if ai_key else None,
+                **({"local": vision_local.status()} if vision_local is not None else {}),
                 **(
                     {"protectAiSummary": protect_ai["aiSummary"]}
                     if ai_key and "aiSummary" in protect_ai
                     else {}
                 ),
             },
-            "cameras": {
-                cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
-            },
+            "cameras": self._status_cameras(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -215,6 +255,9 @@ class KeystoneRuntime:
             active["lprOcr"] = str(getattr(self.lpr, "ocr_provider", "unloaded"))
         if self.enhancer is not None:
             active["faceEnhancer"] = str(getattr(self.enhancer, "active_provider", "unloaded"))
+        vision_local = getattr(self.vision, "local", None)
+        if vision_local is not None:
+            active["visionCaptioner"] = vision_local.active_provider
         if self.stt is not None:
             enc_prov = getattr(self.stt, "encoder_provider", None)
             dec_prov = getattr(self.stt, "decoder_provider", None)
@@ -294,6 +337,7 @@ class KeystoneRuntime:
         }
 
     async def start(self) -> None:
+        self._stopping = False
         if self.config.controller.trusted_peers:
             LOG.warning(
                 "controller.trusted_peers allows these additional Protect adoption sources: %s. "
@@ -303,15 +347,31 @@ class KeystoneRuntime:
         ai_key = self.config.device.enabled
 
         # Pin controller TLS fingerprints (control/media share :7442/:7444; search :7443 may differ)
-        control_fp, _ = await asyncio.to_thread(
-            load_or_pin_fingerprint,
-            self.config.state_dir,
-            "control",
-            self.config.controller.host,
-            self.config.controller.control_port,
-            configured_fingerprint=self.config.controller.control_fingerprint,
-            auto_pin=self.config.controller.auto_pin_tls,
-        )
+        controller = self.config.controller
+        try:
+            control_fp, _ = await asyncio.to_thread(
+                load_or_pin_fingerprint,
+                self.config.state_dir,
+                "control",
+                controller.host,
+                controller.control_port,
+                configured_fingerprint=controller.control_fingerprint,
+                auto_pin=controller.auto_pin_tls,
+            )
+        except PeerCertificateError as exc:
+            endpoint = format_endpoint(controller.host, controller.control_port)
+            reason = str(exc.__cause__ or exc)
+            msg = (
+                f"Could not fetch UniFi Protect control TLS certificate from {endpoint} ({reason}). "
+                "Check controller.host (controller_ip in Home Assistant) and verify firewall rules "
+                f"allow TCP {controller.control_port} from Keystone to Protect (on a UniFi gateway "
+                "running Protect across VLANs, allow traffic to the Gateway zone / LAN Local, "
+                "not only inter-VLAN rules)."
+            )
+            LOG.error("%s", msg)
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(msg) from exc
+            raise PeerCertificateError(msg) from exc
 
         search_fp: str | None = None
         client_ssl = None
@@ -380,6 +440,11 @@ class KeystoneRuntime:
             except Exception as exc:
                 LOG.error("License plate recognition not ready: %s", exc)
 
+        # Built-in caption model: a first download takes minutes, so it loads in the background.
+        # Captions wait for it; everything else starts now. Errors show in the vision status.
+        if self.vision is not None and getattr(self.vision, "local", None) is not None:
+            self._vision_prepare_task = asyncio.create_task(self.vision.prepare())
+
         if ai_key:
             assert self.store is not None
             assert self.vision is not None
@@ -411,7 +476,7 @@ class KeystoneRuntime:
             )
 
             async def _on_adopted() -> None:
-                if self.search is not None:
+                if not self._stopping and self.search is not None:
                     await self.search.start()
 
             def _on_reset_notify() -> None:
@@ -453,8 +518,11 @@ class KeystoneRuntime:
                     msg = (
                         f"AI Key management listener failed to bind "
                         f"{self.config.device.bind_host}:{self.config.device.mgmt_port} "
-                        "(address already in use). Free that port, set device.bind_host to a dedicated "
-                        "LAN IP, or run Keystone on a dedicated IP (Docker macvlan)."
+                        "(address already in use). UniFi Protect always connects to an AI Key on TCP 8080, "
+                        "so changing device.mgmt_port will fail adoption. Move the other service off that "
+                        "port (in Home Assistant, change that app's host port in its Network settings), "
+                        "set device.bind_host to a dedicated LAN IP, or run Keystone on a dedicated IP "
+                        "(Docker macvlan)."
                     )
                     LOG.error("%s", msg)
                     raise OSError(exc.errno, msg) from exc
@@ -525,7 +593,17 @@ class KeystoneRuntime:
             if self.worker is not None:
                 self.worker.detector = getattr(self.aiport, "detector", None)
                 self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
+                self.worker.camera_name_lookup = getattr(
+                    self.aiport, "lookup_protect_camera_name", None
+                )
             await self.aiport.start()
+        elif self.config.controller.api_key:
+            if self.worker is not None:
+                self.worker.camera_name_lookup = self._lookup_protect_camera_name
+            self._camera_names_task = asyncio.create_task(
+                poll_protect_camera_names(self.config, self._update_camera_names),
+                name="keystone-camera-names",
+            )
 
         if self.config.device.discovery_enabled:
             targets: list[DiscoveryTarget] = []
@@ -561,7 +639,7 @@ class KeystoneRuntime:
 
         if self.control is not None:
             await self.control.start()
-        if self.search is not None and self.config.embeddings.enabled:
+        if not self._stopping and self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
         if self.store is not None:
@@ -586,25 +664,41 @@ class KeystoneRuntime:
             )
 
     async def stop(self) -> None:
-        aiport_cleanup_ok = True
-        if self.discovery is not None:
-            await self.discovery.stop()
-            self.discovery = None
-        if self.aiport is not None:
-            aiport_cleanup_ok = await self.aiport.stop()
-            if aiport_cleanup_ok:
-                self.aiport = None
-        # Stop control first: its adoption/reset callbacks must be drained before the
-        # final search stop, or a queued callback can recreate the search task.
+        # Keep the service reachable if an await is interrupted and shutdown must be retried.
+        self._stopping = True
+        if self.control is not None:
+            self.control.on_adopted = None
+        if self._mgmt_runner is not None:
+            await self._mgmt_runner.cleanup()
+            self._mgmt_runner = None
         if self.control is not None:
             await self.control.stop()
         if self.search is not None:
             await self.search.stop()
+            self.search = None
+        aiport_cleanup_ok = True
+        if self.discovery is not None:
+            await self.discovery.stop()
+            self.discovery = None
+        camera_names_task = getattr(self, "_camera_names_task", None)
+        if camera_names_task is not None:
+            camera_names_task.cancel()
+            await join_cancelled_task(camera_names_task)
+            self._camera_names_task = None
+        vision_prepare_task = getattr(self, "_vision_prepare_task", None)
+        if vision_prepare_task is not None:
+            # Cancelling the task can't stop its worker thread; signal the load first so it stops
+            # at its next stage instead of compiling on and publishing a model after close().
+            self.vision.begin_shutdown()
+            vision_prepare_task.cancel()
+            await join_cancelled_task(vision_prepare_task)
+            self._vision_prepare_task = None
+        if self.aiport is not None:
+            aiport_cleanup_ok = await self.aiport.stop()
+            if aiport_cleanup_ok:
+                self.aiport = None
         if self.worker is not None:
             await self.worker.stop()
-        if self._mgmt_runner is not None:
-            await self._mgmt_runner.cleanup()
-            self._mgmt_runner = None
         if self._web_runner is not None:
             await self._web_runner.cleanup()
             self._web_runner = None

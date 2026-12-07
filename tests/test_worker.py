@@ -1,28 +1,41 @@
 import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager, closing
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from PIL import Image
 
 from keystone.config import Config
+from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
-from keystone.worker import MediaClip, WorkerService, export_lead_seconds
+from keystone.worker import (
+    MediaClip,
+    MediaFetchError,
+    WorkerService,
+    count_person_trackers,
+    event_detection_types,
+    export_lead_seconds,
+)
 
 VECTOR = [1.0] + [0.0] * 767
 
 
 @pytest.fixture
-def worker(tmp_path):
+def worker(tmp_path, request):
     config = Config(state_dir=tmp_path)
     config.controller.host = "controller.local"
     config.vision.max_frames = 1
+    config.vision.max_concurrency = getattr(request, "param", config.vision.max_concurrency)
     service = WorkerService(
         config,
         SimpleNamespace(mac="abc"),
@@ -90,10 +103,8 @@ async def test_segment_routes(worker, video):
 
 
 EXPORT_START = 1_700_000_010_000
-EXPORT_URL = (
-    "/internal/aiprocessors/video/export"
-    f"?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
-)
+EXPORT_PATH = "/internal/aiprocessors/video/export"
+EXPORT_URL = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
 
 
 @pytest.fixture
@@ -103,7 +114,8 @@ def seeks(monkeypatch):
 
     async def fake_ffmpeg(*args, **_kwargs):
         seen.append(args[args.index("-ss") + 1])
-        Path(args[-1]).write_bytes(b"frame")
+        mp4 = Path(args[args.index("-i") + 1]).read_bytes()
+        Path(args[-1]).write_bytes(b"frame:" + mp4)
         return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
 
     monkeypatch.setattr("keystone.worker.asyncio.create_subprocess_exec", fake_ffmpeg)
@@ -169,6 +181,373 @@ async def test_recognize_decodes_key_moments_at_their_real_time(worker, seeks):
     )
     # 3 s into the event is 7 s into a clip that starts 4 s early.
     assert seeks == ["7.000"]
+
+
+@pytest.fixture
+def long_recognize_event():
+    return {
+        "ramType": "video",
+        "reqUrl": f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={EXPORT_START + 30_000}&format=ubv",
+        "resUrl": "/result",
+        "camera": "cam",
+        "event": "evt",
+        "start": EXPORT_START,
+        "end": EXPORT_START + 30_000,
+        "keyMoments": [EXPORT_START + 4000, EXPORT_START + 23_000],
+        "thumbnailMeta": [
+            object_meta(1, EXPORT_START + 3500, "animal"),
+            object_meta(2, EXPORT_START + 14_804, "animal"),
+            object_meta(3, EXPORT_START + 15_523, "person"),
+        ],
+    }
+
+
+def object_meta(tracker, ts, kind=None, confidence=0.9):
+    roi = {"trackerId": tracker, "coord": [200, 100, 300, 400], "confidence": confidence}
+    if kind is not None:
+        roi["objectType"] = kind
+    return {"ts": ts, "roi": roi}
+
+
+def export_window(url):
+    query = parse_qs(urlsplit(url).query)
+    assert query["format"] == ["mp4"]
+    return int(query["start"][0]), int(query["end"][0])
+
+
+async def test_recognize_indexes_the_full_event_and_logs_callback(worker, seeks, long_recognize_event, caplog):
+    body = long_recognize_event
+    body["thumbnailMeta"] += [
+        object_meta(4, EXPORT_START + 16_019, "animal"),
+        object_meta(5, EXPORT_START + 29_000, "animal", confidence=0.1),
+    ]
+    body["roiMeta"] = [object_meta(True, EXPORT_START + 4000, "person")]
+    worker.config.embeddings.max_objects_per_event = 4
+    worker.vision.describe.return_value = VisionResult(
+        description="A person and three animals cross the driveway.", tags=["driveway"]
+    )
+    worker.wildlife.classify = AsyncMock(return_value=None)
+    del worker._fetch_bytes, worker._extract_frame
+    extra_start = EXPORT_START + 15_023
+    worker._fetch_media = AsyncMock(side_effect=[
+        (b"main", {"x-start-timestamp": str(EXPORT_START - 4000)}),
+        (b"extra", {"x-start-timestamp": str(extra_start - 1250)}),
+    ])
+
+    with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+        await execute(worker, "recognizeKeyFrames", body)
+
+    assert [export_window(c.args[0]) for c in worker._fetch_media.await_args_list] == [
+        (EXPORT_START, EXPORT_START + 15_000),
+        (extra_start, EXPORT_START + 16_519),
+    ]
+    # VLM seek and both in-window object seeks use the primary lead. Both extra targets share
+    # one export, and their seeks use its start and its own lead instead.
+    assert seeks == ["8.000", "1.750", "2.246", "7.500", "18.804"]
+    assert worker.vision.describe.await_args.args[0] == [b"frame:main"]
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == [4.0]
+    assert [c.args[0] for c in worker.embedder.embed_image_crops.await_args_list] == [
+        b"frame:main", b"frame:main", b"frame:extra", b"frame:extra",
+    ]
+    assert worker.wildlife.classify.await_count == 3
+    assert {s.object_class for s in worker._recent_sightings} == {"person", "animal"}
+    payload = worker._post_ram_callback.await_args.args[1]
+    tags = payload["thumbnailTags"]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in tags] == [
+        (i, meta["ts"]) for i, meta in enumerate(body["thumbnailMeta"][:4], start=1)
+    ]
+    assert "person" in {tag["tag"] for tag in tags[2]["tags"]}
+    assert "driveway" in {tag["tag"] for tag in payload["keyMomentsTags"][0]["tags"]}
+    assert all("driveway" not in {tag["tag"] for tag in t["tags"]} for t in tags)
+    assert "recognizeKeyFrames metadata event=evt cam=cam ramType=video" in caplog.text
+    assert f"start={EXPORT_START} end={EXPORT_START + 30_000} duration_ms=30000" in caplog.text
+    assert f"keyMoments={body['keyMoments']}" in caplog.text
+    assert f"thumbnailMeta=[(1, {EXPORT_START + 3500}, 'animal')" in caplog.text
+    assert "region_counts={'thumbnailMeta': 5, 'roiMeta': 0, 'personMeta': 0, 'vehicleMeta': 0}" in caplog.text
+    assert "skipped_malformed={'roiMeta': {'tracker_or_coord': 1}}" in caplog.text
+    assert f"window=({EXPORT_START}, {EXPORT_START + 15_000})" in caplog.text
+    assert f"(3, {EXPORT_START + 15_523}, 'person', 'existing')" in caplog.text
+    assert "outside_window=2" in caplog.text
+    assert "capped=1 max_objects_per_event=4" in caplog.text
+    summary = [(t["trackerID"], t["keyMomentMs"], len(t["tags"])) for t in tags]
+    assert f"callback event=evt cam=cam delivered=True thumbnailTags={summary} searchSnapshots=[]" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["fetch", "extract"])
+async def test_recognize_extra_slice_failure_preserves_caption_and_other_objects(
+    worker, long_recognize_event, caplog, failure
+):
+    body = long_recognize_event
+    surviving_ts = EXPORT_START + (26_000 if failure == "fetch" else 16_019)
+    body["thumbnailMeta"].append(object_meta(4, surviving_ts, "person"))
+    if failure == "fetch":
+        worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404), b"extra"]
+    else:
+        worker._fetch_bytes.side_effect = [b"main", b"extra"]
+
+    async def extract(clip, offset):
+        if failure == "extract" and clip == b"extra" and offset == 0.5:
+            raise RuntimeError("invalid MP4")
+        return b"frame"
+
+    worker._extract_frame.side_effect = extract
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "Motion in the yard."
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, EXPORT_START + 3500), (2, EXPORT_START + 14_804), (4, surviving_ts)
+    ]
+    warning = "Skipping index slice" if failure == "fetch" else "Skipping index frame"
+    assert f"{warning} event=evt" in caplog.text
+
+
+async def test_recognize_preserves_thumbnail_timestamps_just_outside_event(worker, long_recognize_event):
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, body["start"] - 23, "person"),
+        object_meta(2, body["end"] + 31, "person"),
+        object_meta(3, body["end"] + 10_000, "person"),
+    ]
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, body["start"] - 23), (2, body["end"] + 31),
+    ]
+    assert worker._fetch_bytes.await_count == 3
+    assert worker._extract_frame.await_args_list[-2:] == [call(b"media", 0.5), call(b"media", 0.5)]
+
+
+@pytest.mark.parametrize("backend", ["clip", "ollama"])
+@pytest.mark.parametrize(("person_kind", "vehicle_kind"), [(None, " VeHiClE "), ("PeRsOn", None)])
+async def test_recognize_fallback_snapshots_use_typed_metadata_and_extra_frames(
+    worker, long_recognize_event, caplog, backend, person_kind, vehicle_kind
+):
+    worker.config.embeddings.backend = backend
+    worker.embedder.embed_text = AsyncMock(return_value=VECTOR)
+    body = long_recognize_event
+    body["thumbnailMeta"] = []
+    person_ts, vehicle_ts = EXPORT_START + 25_000, EXPORT_START + 25_700
+    body["personMeta"] = [object_meta(1, person_ts, person_kind)]
+    body["vehicleMeta"] = [object_meta(2, vehicle_ts, vehicle_kind)]
+    worker._fetch_bytes.side_effect = [b"main", b"extra"]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "red").save(frame, format="JPEG")
+    worker._extract_frame.side_effect = [b"caption frame", frame.getvalue(), frame.getvalue()]
+
+    with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+        await execute(worker, "recognizeKeyFrames", body)
+
+    assert worker._extract_frame.await_args_list == [call(b"main", 4.0), call(b"extra", 0.5), call(b"extra", 1.2)]
+    assert worker.embedder.embed_text.await_count == (1 if backend == "ollama" else 0)
+    kwargs = worker._post_ram_callback.await_args.kwargs
+    payload = worker._post_ram_callback.await_args.args[1]
+    tags = [tag for tag in payload["keyMomentsTags"] if "searchSnapshots" in tag]
+    assert [
+        (t["keyMomentMs"], s["trackerID"], s["smartDetectSnapshotType"])
+        for t in tags for s in t["searchSnapshots"]
+    ] == [(person_ts, 1, "person"), (vehicle_ts, 2, "vehicle")]
+    assert [name for name, _ in kwargs["images"]] == ["1", "2"]
+    assert all(Image.open(BytesIO(data)).size == (36, 48) for _, data in kwargs["images"])
+    summary = [(1, person_ts, len(tags[0]["tags"])), (2, vehicle_ts, len(tags[1]["tags"]))]
+    assert f"thumbnailTags=[] searchSnapshots={summary}" in caplog.text
+
+
+async def test_describe_image_logs_index_metadata_and_callback(worker, caplog):
+    with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+        await execute(worker, "recognizeKeyFrames", {
+            "ramType": "image", "reqUrl": "/image", "event": "evt", "camera": "cam",
+            "start": 1000, "end": 2000, "keyMoment": 1600,
+            "thumbnailMeta": [object_meta(1, 1600, "person")],
+            "vehicleMeta": [{"ts": True, "roi": {}}, object_meta(2, 1600)],
+        })
+
+    assert "describeImage metadata event=evt cam=cam ramType=image" in caplog.text
+    assert "start=1000 end=2000 duration_ms=1000 keyMoments=[1600]" in caplog.text
+    assert "thumbnailMeta=[(1, 1600, 'person')]" in caplog.text
+    assert "region_counts={'thumbnailMeta': 1, 'roiMeta': 0, 'personMeta': 0, 'vehicleMeta': 1}" in caplog.text
+    assert "skipped_malformed={'vehicleMeta': {'timestamp': 1}} window=None" in caplog.text
+    assert "describeImage indexing event=evt cam=cam selected=[]" in caplog.text
+    assert "describeImage callback event=evt cam=cam delivered=True thumbnailTags=[] searchSnapshots=[]" in caplog.text
+
+
+@pytest.mark.parametrize("with_person", [False, True], ids=["vehicle-only", "mixed"])
+async def test_describe_image_splits_protect_identity_labels(worker, with_person):
+    vehicle = object_meta(2, 3000, "vehicle")
+    vehicle["roi"]["matchedName"] = "14T734"
+    body = caption_request("native-identities", "image")["payload"]
+    body["vehicleMeta"] = [vehicle]
+    expected_people = []
+    if with_person:
+        person = object_meta(1, 3000, "person")
+        person["roi"]["matchedName"] = "Maya"
+        body["personMeta"] = [person]
+        expected_people = ["Maya (identified by UniFi Protect)"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    kwargs = worker.vision.describe.await_args.kwargs
+    assert kwargs["people"] == expected_people
+    assert kwargs["vehicles"] == ["14T734 (vehicle identified by UniFi Protect license plate)"]
+
+
+async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(worker, long_recognize_event):
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "vehicle"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="Red Tesla sedan drives up the driveway.",
+        tags=["red", "tesla", "driveway"],
+        attributes={"vehicle_color": "red", "vehicle_make": "Tesla"},
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert {"vehicle", "red", "tesla"} <= tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
+async def test_recognize_failed_extra_export_backfills_and_falls_back_to_snapshot(worker, long_recognize_event):
+    # Cap=1: high-confidence out-of-window thumbnail fails -> backfills with in-window thumbnail.
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            object_meta(1, EXPORT_START + 25_000, "person", confidence=0.95),
+            object_meta(2, EXPORT_START + 3500, "person", confidence=0.5),
+        ],
+    }
+    worker.config.embeddings.max_objects_per_event = 1
+    worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404)]
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (2, EXPORT_START + 3500)
+    ]
+
+    # Unavailable boundary thumbnail -> falls back to usable in-window ROI snapshot.
+    worker._post_ram_callback.reset_mock()
+    worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404)]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "blue").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+    body_fb = {
+        **long_recognize_event,
+        "thumbnailMeta": [object_meta(1, EXPORT_START - 200, "person", confidence=0.9)],
+        "roiMeta": [object_meta(9, EXPORT_START + 3500, "person", confidence=0.8)],
+    }
+    await execute(worker, "recognizeKeyFrames", body_fb)
+
+    fb_payload = worker._post_ram_callback.await_args.args[1]
+    assert "thumbnailTags" not in fb_payload
+    snaps = [s for km in fb_payload["keyMomentsTags"] for s in km.get("searchSnapshots", ())]
+    assert [(s["trackerID"], s["smartDetectSnapshotType"]) for s in snaps] == [(9, "person")]
+
+
+async def test_recognize_skips_late_starting_extra_export_frame(worker, seeks, long_recognize_event, caplog):
+    body = long_recognize_event
+    early_ts, late_ts = EXPORT_START + 20_000, EXPORT_START + 21_500
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "animal"),
+        object_meta(2, early_ts, "person"),
+        object_meta(3, late_ts, "person"),
+    ]
+    del worker._fetch_bytes, worker._extract_frame
+    # Extra slice requests [19_500, 22_000], but Protect's recording starts at 21_000 (1s after early_ts).
+    worker._fetch_media = AsyncMock(side_effect=[
+        (b"main", {"x-start-timestamp": str(EXPORT_START)}),
+        (b"extra", {"x-start-timestamp": str(EXPORT_START + 21_000)}),
+    ])
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, EXPORT_START + 3500),
+        (3, late_ts),
+    ]
+    assert f"Skipping late index frame event=evt ts={early_ts}" in caplog.text
+
+
+async def test_recognize_skips_extra_exports_when_deadline_is_tight(worker, long_recognize_event, caplog):
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "animal"),
+        object_meta(2, EXPORT_START + 25_000, "person"),
+    ]
+    await worker.submit({"command": "recognizeKeyFrames", "payload": body})
+    job = worker._queue.get_nowait()
+    job.deadline = time.monotonic() + 10.0  # below headroom -> skip optional extra export
+    await worker._execute(job)
+
+    assert worker._fetch_bytes.await_count == 1
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, EXPORT_START + 3500)
+    ]
+    assert "extra-export budget exhausted" in caplog.text
+
+
+async def test_multi_person_identity_guard_counts_untyped_person_meta_and_boundary_thumbnails(
+    worker, long_recognize_event
+):
+    assert count_person_trackers(
+        {"personMeta": [object_meta(1, 1000), object_meta(2, 1200)]}, 0, 5000
+    ) == 2
+
+    # Recognized person inside clip + second person at boundary thumbnail must not seed identity propagation.
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            {
+                "ts": EXPORT_START + 3500,
+                "roi": {
+                    "trackerId": 1,
+                    "coord": [200, 100, 300, 400],
+                    "objectType": "person",
+                    "attributes": {"matchedName": "Alice"},
+                },
+            },
+            object_meta(2, EXPORT_START - 200, "person"),
+        ],
+    }
+    await execute(worker, "recognizeKeyFrames", body)
+    assert all(s.identities == () for s in worker._recent_sightings)
+
+
+async def test_recognize_preserves_out_of_window_wildlife_during_vlm_reconciliation(
+    worker, long_recognize_event
+):
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            object_meta(1, EXPORT_START + 3500, "animal"),
+            object_meta(2, EXPORT_START + 25_000, "animal"),
+        ],
+    }
+    worker.wildlife.classify = AsyncMock(side_effect=[
+        WildlifeResult("dog", 0.45, False, ("dog", "animal")),
+        WildlifeResult("coyote", 0.42, True, ("coyote", "animal")),
+    ])
+    worker.vision.describe.return_value = VisionResult(
+        description="A dog crosses the driveway.",
+        tags=["dog", "driveway"],
+        animals=["dog"],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "dog" in tags_by_id[1] and "coyote" not in tags_by_id[1]
+    assert "coyote" in tags_by_id[2] and "dog" not in tags_by_id[2]
 
 
 async def test_recognize_person_and_wildlife(worker):
@@ -569,14 +948,14 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
         is False
     )
 
-    # Structured animals=["deer"] overrides CLIP bobcat, appends deer to generic prose, and tags thumbnail.
+    # Structured animals=["fox squirrel"] resolves to squirrel, appends it to generic prose, and tags thumbnail.
     worker.wildlife.classify = AsyncMock(return_value=None)
     worker.vision.describe = AsyncMock(
         return_value=VisionResult(
             description="Animal stands still near the right edge of the driveway.",
             tags=["driveway"],
             subjects=["animal"],
-            animals=["deer"],
+            animals=["fox squirrel"],
             vehicle_interaction="none",
         )
     )
@@ -602,12 +981,17 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     )
     payload = worker._post_ram_callback.await_args.args[1]
     assert payload["description"] == (
-        "Animal stands still near the right edge of the driveway. Detected animal: deer."
+        "Animal stands still near the right edge of the driveway. Detected animal: squirrel."
     )
-    assert "deer" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
-    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+    assert "squirrel" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "squirrel", "isPredator": False}]
     # Cross-camera sighting also carries the reconciled species for downstream cameras.
-    assert "Detected animal: deer." in worker._recent_sightings[-1].description
+    assert "Detected animal: squirrel." in worker._recent_sightings[-1].description
+
+    hint = worker._build_context_hint(
+        camera_id="next", start_ms=5100, end_ms=5200, queries=[("animal", VECTOR)]
+    )
+    assert "animal (species=squirrel)" in hint
 
     # describeImage path also consumes structured animals into description, tags, and sightings.
     worker.vision.describe = AsyncMock(
@@ -630,12 +1014,23 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
             "start": 6000,
             "end": 6000,
             "keyMoment": 6000,
+            "thumbnailMeta": [
+                {"ts": 6000, "roi": {"trackerId": i, "coord": [50, 50, 200, 200], "objectType": kind}}
+                for i, kind in enumerate(("animal", "vehicle", "vehicle"), start=1)
+            ],
         },
     )
     desc_payload = worker._post_ram_callback.await_args.args[1]
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+    assert worker._recent_sightings[-1].class_tracker_count == 1
+    for query_class in ("animal", None):
+        hint = worker._build_context_hint(
+            camera_id="next", start_ms=6200, end_ms=6300, queries=[(query_class, VECTOR)]
+        )
+        assert "animal (species=deer)" in hint
+
 
 
 def test_localized_mixed_class_sightings_use_structured_subjects(worker):
@@ -669,6 +1064,20 @@ def test_localized_sightings_without_subjects_ignore_prose_class_words(worker):
     )
 
     assert {s.object_class for s in worker._recent_sightings} == {"person"}
+
+
+def test_vision_allowed_cameras_prevents_unlisted_sightings_from_being_stored(worker):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    for camera_id in ("unlisted", "aa:BB"):
+        worker._record_sightings(
+            camera_id=camera_id,
+            start_ms=1000,
+            end_ms=5000,
+            description="A person walks past the doorway.",
+            queries=[("person", VECTOR)],
+        )
+
+    assert [sighting.camera_id for sighting in worker._recent_sightings] == ["aa:BB"]
 
 
 @pytest.mark.parametrize("ram_type", ["video", "image"])
@@ -743,6 +1152,279 @@ def caption_request(event, ram_type="video"):
     }
 
 
+def on_demand_request(event="manual"):
+    return {
+        "command": "RequestAI",
+        "payload": {
+            "targetUri": ":7968/on_demand_inference",
+            "timeoutMs": 15_000,
+            "resUrl": "/result",
+            "payload": {"cameraId": "cam", "eventId": event, "videoUrl": "/export"},
+        },
+    }
+
+
+async def test_vision_allowed_cameras_summary_denial_leaves_caption_health_alone(worker):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    worker._record_job_failure("on_demand", "cam", "provider down")
+
+    async with running(worker):
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    status = worker.status()
+    assert (status["completed"], status["captionsSkipped"]["camera"]) == (1, 1)
+    assert (status["captionConsecutiveFailed"], status["captionLastSuccessAt"]) == (1, None)
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+@pytest.mark.parametrize("object_types", [[], ["vehicle"]])
+async def test_vision_allowed_cameras_skips_event_before_object_filter(worker, caplog, ram_type, object_types):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    worker.config.vision.caption_object_types = object_types
+    worker._vlm_gate.caption = Mock(side_effect=AssertionError("Unlisted cameras must not reserve a vision slot"))
+    request = caption_request("unlisted", ram_type)
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await execute(worker, request["command"], request["payload"])
+
+    worker._vlm_gate.caption.assert_not_called()
+    worker.vision.describe.assert_not_awaited()
+    worker._post_ram_callback.assert_awaited_once()
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert (payload["eventId"], payload["status"], payload["description"]) == ("unlisted", "success", "")
+    if ram_type == "video":
+        assert payload["thumbnailTags"][0]["imgEmbed"] == VECTOR
+    assert worker.status()["captionsSkipped"] == {"camera": 1, "object_type": 0}
+    assert caplog.text.count("Skipping caption event=unlisted cam=cam-unlisted objects=['person'] reason=camera") == 1
+
+
+async def test_vision_allowed_cameras_count_no_skips_with_vision_disabled(worker):
+    worker.vision.enabled = False
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    request = caption_request("unlisted")
+
+    await execute(worker, request["command"], request["payload"])
+
+    worker.vision.describe.assert_not_awaited()
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 0}
+    assert worker.caption_count == 1
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_vision_allowed_cameras_passes_normalized_camera_id_to_event_describe(worker, ram_type):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    request = caption_request("allowed", ram_type)
+    request["payload"]["camera"] = "aa:BB"
+
+    await execute(worker, request["command"], request["payload"])
+
+    worker.vision.describe.assert_awaited_once()
+    assert worker.vision.describe.await_args.kwargs["camera_id"] == "aa:BB"
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Motion in the yard."
+
+
+@pytest.mark.parametrize(
+    ("body", "camera"),
+    [
+        ({"cameraId": "unlisted", "camera": "aa:BB", "videoUrl": "/export?camera=aa:BB"}, "unlisted"),
+        ({"reqUrls": ["", "/export?camera=unlisted", "/export?camera=aa:BB"]}, "unlisted"),
+        ({"videoUrl": "/export"}, "?"),
+    ],
+)
+async def test_vision_allowed_cameras_blocks_summary_before_media(worker, caplog, body, camera):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    worker._scan_faces_images = AsyncMock(return_value=None)
+    worker._vlm_gate.summary = Mock(side_effect=AssertionError("Unlisted cameras must not reserve a vision slot"))
+    request = on_demand_request()
+    request["payload"]["payload"] = {**body, "eventId": "manual"}
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await execute(worker, request["command"], request["payload"])
+
+    worker._fetch_bytes.assert_not_awaited()
+    worker._extract_frame.assert_not_awaited()
+    worker._scan_faces_images.assert_not_awaited()
+    worker._vlm_gate.summary.assert_not_called()
+    worker.vision.describe.assert_not_awaited()
+    worker._post_json_callback.assert_awaited_once()
+    assert worker._post_json_callback.await_args.args[1] == {
+        "description": "AI Summary is turned off for this camera in Keystone.",
+    }
+    assert worker.status()["captionsSkipped"] == {"camera": 1, "object_type": 0}
+    assert worker.caption_count == 0
+    assert caplog.text.count(f"Skipping AI Summary event=manual cam={camera} reason=camera") == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "selected"),
+    [
+        (
+            {"cameraId": "aa:BB", "camera": "unlisted", "videoUrl": "/preferred?camera=unlisted",
+             "reqUrls": ["/unused"], "reqUrl": "/unused"},
+            "/preferred?camera=unlisted",
+        ),
+        ({"camera": "aa:BB", "reqUrl": "/fallback?camera=unlisted"}, "/fallback?camera=unlisted"),
+        ({"reqUrls": ["", "/selected?camera=aa:BB", "/unused?camera=unlisted"]}, "/selected?camera=aa:BB"),
+    ],
+)
+async def test_vision_allowed_cameras_preserves_summary_camera_and_url_precedence(worker, body, selected):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    request = on_demand_request()
+    request["payload"]["payload"] = {**body, "eventId": "manual"}
+
+    await execute(worker, request["command"], request["payload"])
+
+    worker._fetch_bytes.assert_awaited_once_with(worker.media_origin + selected)
+    worker.vision.describe.assert_awaited_once()
+    assert worker.vision.describe.await_args.kwargs["camera_id"] == "aa:BB"
+    assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
+
+
+@pytest.mark.parametrize(("ram_type", "object_type"), [("video", "vehicle"), ("video", None), ("image", "vehicle")])
+async def test_caption_object_type_skip_preserves_callback_and_latency(worker, caplog, ram_type, object_type):
+    worker.config.vision.caption_object_types = ["person", "animal"]
+    worker._vlm_gate.caption = Mock(side_effect=AssertionError("Skipped captions must not reserve a vision slot"))
+    worker.caption_count, worker.caption_total_ms, worker.last_caption_ms = 2, 37, 19
+    request = caption_request("filtered", ram_type)
+    request["payload"]["thumbnailMeta"] = [object_meta(1, 3000, object_type)] if object_type else []
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await execute(worker, request["command"], request["payload"])
+
+    worker._vlm_gate.caption.assert_not_called()
+    worker.vision.describe.assert_not_awaited()
+    worker._post_ram_callback.assert_awaited_once()
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert (payload["eventId"], payload["status"], payload["description"]) == ("filtered", "success", "")
+    if ram_type == "video" and object_type:
+        assert payload["thumbnailTags"][0]["imgEmbed"] == VECTOR
+        assert "vehicle" in {tag["tag"] for tag in payload["thumbnailTags"][0]["tags"]}
+    assert not worker._recent_sightings
+    assert (worker.caption_count, worker.caption_total_ms, worker.last_caption_ms) == (2, 37, 19)
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 1}
+    assert next(e for e in worker.recent_activity if e["eventId"] == "filtered")["captionSkipped"] == "object_type"
+    objects = [object_type] if object_type else []
+    assert caplog.text.count(f"Skipping caption event=filtered cam=cam-filtered objects={objects} reason=object_type") == 1
+
+
+async def test_caption_skips_leave_the_caption_health_streak_alone(worker):
+    worker.config.vision.caption_object_types = ["animal"]
+    worker._record_job_failure("recognizeKeyFrames", "cam-x", "provider down")
+
+    async with running(worker):
+        await worker.submit(caption_request("skipped"))
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    status = worker.status()
+    assert (status["completed"], status["captionsSkipped"]) == (1, {"camera": 0, "object_type": 1})
+    assert (status["captionConsecutiveFailed"], status["captionLastSuccessAt"]) == (1, None)
+
+
+@pytest.mark.parametrize("wildlife_promotion", [False, True])
+async def test_caption_object_type_matches_mixed_events_and_wildlife(worker, wildlife_promotion):
+    worker.config.vision.caption_object_types = ["animal" if wildlife_promotion else "person"]
+    body = caption_request("allowed")["payload"]
+    if wildlife_promotion:
+        body["smartDetectTypes"] = ["animal"]
+        worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("deer", 0.4, False, ("deer",)))
+    else:
+        body["thumbnailMeta"].append(object_meta(2, 3000, "vehicle"))
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    focus = worker.vision.describe.await_args.kwargs["focus_objects"]
+    assert focus == (["person", "animal"] if wildlife_promotion else ["person", "vehicle"])
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 0}
+    assert worker.caption_count == 1
+
+
+@pytest.mark.parametrize("source", ["personMeta", "smartDetectTypes"])
+async def test_caption_object_types_see_detections_beyond_thumbnails(worker, source):
+    # The thumbnails list only a vehicle; the person appears in other Protect metadata.
+    worker.config.vision.caption_object_types = ["person"]
+    body = caption_request("hidden-person")["payload"]
+    body["thumbnailMeta"] = [object_meta(1, 3000, "vehicle")]
+    body[source] = [object_meta(2, 3000)] if source == "personMeta" else ["vehicle", "person"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 0}
+
+
+def test_event_detection_types_reads_all_metadata_and_smart_types():
+    body = {
+        "thumbnailMeta": [object_meta(1, 3000, "vehicle")],
+        "vehicleMeta": [object_meta(2, 3000)],
+        "faceMeta": [object_meta(3, 3000)],
+        "smartDetectTypes": ["licensePlate", "Animal", "smoke"],
+    }
+    assert event_detection_types(body) == {"vehicle", "person", "animal"}
+    assert event_detection_types({"smartDetectTypes": ["face", "package"]}) == {"person", "package"}
+    assert event_detection_types({}) == set()
+
+
+async def test_caption_object_types_do_not_filter_on_demand_summary(worker):
+    worker.config.vision.caption_object_types = ["animal"]
+    request = on_demand_request()
+
+    await execute(worker, request["command"], request["payload"])
+
+    assert worker.vision.describe.await_args.kwargs["summary_only"]
+    assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": 0}
+
+
+async def test_on_demand_summary_passes_remembered_lpr_identity_as_vehicle(worker):
+    worker._remember_event_identities(
+        "manual", [Identity("ABC123", "lpr", kind="vehicle", plate="ABC123")],
+    )
+    request = on_demand_request()
+    await execute(worker, request["command"], request["payload"])
+
+    kwargs = worker.vision.describe.await_args.kwargs
+    assert kwargs["summary_only"] is True
+    assert kwargs["people"] == []
+    assert kwargs["vehicles"] == ["the vehicle with license plate ABC123 (read by license plate recognition)"]
+
+
+@pytest.mark.parametrize("vision_enabled", [False, True])
+async def test_non_clip_indexing_embeds_trigger_types_without_caption(worker, vision_enabled):
+    worker.vision.enabled = vision_enabled
+    worker.config.vision.caption_object_types = ["person"]
+    worker.config.embeddings.backend = "ollama"
+    worker.embedder.embed_text = AsyncMock(return_value=VECTOR)
+    body = caption_request("vehicle")["payload"]
+    body["thumbnailMeta"] = [object_meta(1, 3000, "vehicle")]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_not_awaited()
+    worker.embedder.embed_text.assert_awaited_once_with("vehicle")
+    assert worker._post_ram_callback.await_args.args[1]["thumbnailTags"][0]["imgEmbed"] == VECTOR
+    assert worker.status()["captionsSkipped"] == {"camera": 0, "object_type": int(vision_enabled)}
+    assert worker.caption_count == int(not vision_enabled)
+
+
+async def test_non_clip_indexing_embeds_untyped_metadata_classes(worker):
+    worker.config.vision.caption_object_types = ["person"]
+    worker.config.embeddings.backend = "ollama"
+    worker.embedder.embed_text = AsyncMock(return_value=VECTOR)
+    body = caption_request("untyped")["payload"]
+    body["thumbnailMeta"] = []
+    body["vehicleMeta"] = [object_meta(1, 3000)]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "red").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_not_awaited()
+    worker.embedder.embed_text.assert_awaited_once_with("vehicle")
+
+
 @pytest.fixture
 async def worker_clock(monkeypatch):
     # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
@@ -752,6 +1434,68 @@ async def worker_clock(monkeypatch):
     monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
     monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
     return clock
+
+
+async def test_on_demand_admission_logs_timeout(worker, caplog):
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await worker.submit(on_demand_request())
+
+    assert "Admitted on_demand (camera=cam event=manual queue=1) timeout=15.0s" in caplog.text
+
+
+async def test_on_demand_success_logs_phase_timings(worker, worker_clock, caplog):
+    async def fetch_media(_url):
+        worker_clock.elapsed += 0.3
+        return b"media"
+
+    async def describe(*args, **kwargs):
+        worker_clock.elapsed += 8.1
+        return VisionResult(description="Motion in the yard.")
+
+    async def callback(*args, **kwargs):
+        worker_clock.elapsed += 0.1
+
+    worker._fetch_bytes.side_effect = fetch_media
+    worker.vision.describe.side_effect = describe
+    worker._post_json_callback.side_effect = callback
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await worker.submit(on_demand_request())
+        worker_clock.elapsed = 1
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (1, 0)
+    assert (
+        "On-demand AI Summary event=manual cam=cam in 8.5s: 'Motion in the yard.' "
+        "(timeout=15.0s queued=1.0s media=0.3s vlm_wait=0.0s inference=8.1s callback=0.1s)"
+    ) in caplog.text
+
+
+async def test_on_demand_timeout_logs_in_progress_vlm_wait(worker, worker_clock, caplog):
+    frame_ready = asyncio.Event()
+
+    async def extract_frame(*args):
+        worker_clock.elapsed = 3.6
+        frame_ready.set()
+        return b"frame"
+
+    worker._extract_frame.side_effect = extract_frame
+    async with worker._vlm_gate.caption("cam-busy", "busy"), running(worker):
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(frame_ready.wait(), 1)
+        worker_clock.elapsed = 15.01
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (0, 1)
+    assert worker.caption_last_error == "on_demand (camera=cam): TimeoutError"
+    worker.vision.describe.assert_not_awaited()
+    worker._post_json_callback.assert_not_awaited()
+    assert (
+        "Job on_demand failed (camera=cam event=manual): TimeoutError after 15.0s "
+        "(timeout=15.0s queued=0.0s media=3.6s vlm_wait=11.4s+ (in progress) "
+        "inference=skipped callback=skipped)"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("retain", [True, False])
@@ -831,6 +1575,19 @@ async def test_expired_on_demand_summary_keeps_its_deadline(worker):
     worker.vision.describe.assert_not_awaited()
 
 
+async def test_expired_on_demand_summary_logs_queue_time(worker, worker_clock, caplog):
+    await worker.submit(on_demand_request())
+    worker_clock.elapsed = 16
+    with caplog.at_level(logging.WARNING, logger="keystone.worker"):
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (
+        "Dropping expired on_demand job (camera=cam event=manual) "
+        "(timeout=15.0s queued=16.0s media=skipped"
+    ) in caplog.text
+
+
 @pytest.mark.parametrize("ram_type", ["image", "videoWithRecognition"])
 async def test_expired_caption_without_vision_keeps_original_deadline(worker, ram_type):
     worker.vision.enabled = False
@@ -845,7 +1602,7 @@ async def test_expired_caption_without_vision_keeps_original_deadline(worker, ra
     worker._post_ram_callback.assert_not_awaited()
 
 
-async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(worker, worker_clock):
+async def test_on_demand_preempts_caption_during_caption_burst(worker, worker_clock):
     started = asyncio.Queue()
     finish = asyncio.Queue()
 
@@ -864,19 +1621,11 @@ async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(work
         finish.put_nowait(None)
         assert await asyncio.wait_for(started.get(), 1) == "caption"
         worker_clock.elapsed = 135
-        await worker.submit({
-            "command": "RequestAI",
-            "payload": {
-                "targetUri": ":7968/on_demand_inference",
-                "resUrl": "/result",
-                "timeoutMs": 10_000,
-                "payload": {"event": "manual", "reqUrl": "/export"},
-            },
-        })
-        await asyncio.sleep(0)
+        await worker.submit(on_demand_request())
+        assert await asyncio.wait_for(started.get(), 1) == "summary"
         worker_clock.elapsed = 140
         finish.put_nowait(None)
-        assert await asyncio.wait_for(started.get(), 1) == "summary"
+        assert await asyncio.wait_for(started.get(), 1) == "caption"
         worker_clock.elapsed = 143
         finish.put_nowait(None)
         assert await asyncio.wait_for(started.get(), 1) == "caption"
@@ -886,8 +1635,237 @@ async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(work
 
     assert (worker.completed, worker.failed) == (4, 0)
     assert [item["eventId"] for item in reversed(worker.recent_activity)] == [
-        "first", "second", "manual", "third",
+        "first", "manual", "second", "third",
     ]
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_on_demand_preempts_and_retries_caption(worker, caplog, ram_type):
+    caption_started = asyncio.Event()
+    caption_stopped = asyncio.Event()
+    active = 0
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active
+        active += 1
+        try:
+            assert active == 1
+            if summary_only:
+                assert caption_stopped.is_set()
+                return VisionResult(description="Requested summary.")
+            if not caption_started.is_set():
+                caption_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    caption_stopped.set()
+            return VisionResult(description="Retried caption.")
+        finally:
+            active -= 1
+
+    worker.vision.describe.side_effect = describe
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        async with running(worker):
+            await worker.submit(caption_request("automatic", ram_type))
+            await asyncio.wait_for(caption_started.wait(), 1)
+            await worker.submit(on_demand_request())
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    first, summary, retry = worker.vision.describe.await_args_list
+    assert first == retry and summary.kwargs["summary_only"]
+    worker._post_json_callback.assert_awaited_once_with(
+        "https://controller.local:7444/result", {"description": "Requested summary."}
+    )
+    worker._post_ram_callback.assert_awaited_once()
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Retried caption."
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == ["manual", "automatic"]
+    assert caplog.text.count(
+        "Paused caption event=automatic cam=cam-automatic for on-demand summary event=manual"
+    ) == 1
+
+
+async def test_on_demand_jobs_keep_fifo_order_without_preempting_each_other(worker):
+    inference_started = asyncio.Event()
+    finish_inference = asyncio.Event()
+
+    async def describe(*args, **kwargs):
+        assert kwargs["summary_only"]
+        if not inference_started.is_set():
+            inference_started.set()
+            await finish_inference.wait()
+        return VisionResult(description="Requested summary.")
+
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(on_demand_request("first"))
+        await asyncio.wait_for(inference_started.wait(), 1)
+        await worker.submit(on_demand_request("second"))
+        await worker.submit(on_demand_request("third"))
+        await asyncio.sleep(0)
+        assert worker.vision.describe.await_count == 1
+        finish_inference.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == [
+        "first", "second", "third",
+    ]
+    assert worker._post_json_callback.await_count == worker.vision.describe.await_count == 3
+
+
+async def test_on_demand_waits_until_caption_reaches_describe(worker):
+    scanning = asyncio.Event()
+    finish_scan = asyncio.Event()
+    summary_frame_ready = asyncio.Event()
+
+    async def scan_caption(*args, **kwargs):
+        scanning.set()
+        await finish_scan.wait()
+
+    async def scan_summary(*args):
+        summary_frame_ready.set()
+
+    async def describe(*args, summary_only=False, **kwargs):
+        if not summary_only and worker.vision.describe.await_count == 1:
+            await asyncio.Future()
+        return VisionResult(description="Motion in the yard.")
+
+    worker.faces = SimpleNamespace(
+        ready=True,
+        gallery=SimpleNamespace(names=[], mentioned_names=lambda _: set(), redact_names=lambda text: text),
+    )
+    worker._scan_faces = AsyncMock(return_value=None)
+    worker._scan_faces_for_vehicle_propagation = scan_caption
+    worker._scan_faces_images = scan_summary
+    worker._find_identity_propagation_with_origin = lambda **kwargs: (Identity("Alex", "propagated"), 0, 0.0)
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(scanning.wait(), 1)
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(summary_frame_ready.wait(), 1)
+        worker.vision.describe.assert_not_awaited()
+        finish_scan.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (2, 0)
+    assert worker.vision.describe.await_count == 3
+
+
+async def test_on_demand_timeout_on_lent_slot_resumes_caption(worker, worker_clock):
+    caption_started = asyncio.Event()
+    summary_started = asyncio.Event()
+
+    async def describe(*args, summary_only=False, **kwargs):
+        if summary_only:
+            summary_started.set()
+            await asyncio.Future()
+        if not caption_started.is_set():
+            caption_started.set()
+            await asyncio.Future()
+        return VisionResult(description="Retried caption.")
+
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(caption_started.wait(), 1)
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(summary_started.wait(), 1)
+        worker_clock.elapsed = 16
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (1, 1)
+    assert worker.vision.describe.await_count == 3
+    worker._post_json_callback.assert_not_awaited()
+    worker._post_ram_callback.assert_awaited_once()
+
+
+async def test_caption_cancelled_while_parked_keeps_slot_reserved_until_summary_finishes(worker):
+    caption_started = asyncio.Event()
+    summary_started = asyncio.Event()
+    finish_summary = asyncio.Event()
+    active_summary_task = None
+    caption_task = None
+
+    async def fetch_media(_url):
+        nonlocal caption_task
+        if caption_task is None:
+            caption_task = asyncio.current_task()
+        return b"media"
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active_summary_task
+        if not summary_only:
+            caption_started.set()
+            await asyncio.Future()
+        assert active_summary_task is None
+        active_summary_task = asyncio.current_task()
+        try:
+            summary_started.set()
+            await finish_summary.wait()
+            return VisionResult(description="Requested summary.")
+        finally:
+            active_summary_task = None
+
+    worker._fetch_bytes.side_effect = fetch_media
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(caption_started.wait(), 1)
+        await worker.submit(on_demand_request("first"))
+        await asyncio.wait_for(summary_started.wait(), 1)
+        assert caption_task is not None
+        caption_task.cancel()
+        await asyncio.gather(caption_task, return_exceptions=True)
+        # Replace the cancelled worker so another job can contend for the loaned slot.
+        worker._tasks.append(asyncio.create_task(worker._worker_loop()))
+        await worker.submit(on_demand_request("second"))
+        await asyncio.sleep(0)
+        assert worker.vision.describe.await_count == 2
+        finish_summary.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == ["first", "second"]
+    worker._post_ram_callback.assert_not_awaited()
+    assert worker._post_json_callback.await_count == 2
+
+
+@pytest.mark.parametrize("worker", [2], indirect=True)
+async def test_on_demand_uses_free_slot_then_preempts_newest_caption(worker, caplog):
+    started = asyncio.Queue()
+    finish_captions = asyncio.Event()
+    active = 0
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active
+        active += 1
+        try:
+            assert active <= 2
+            started.put_nowait(summary_only)
+            if not summary_only:
+                await finish_captions.wait()
+            return VisionResult(description="Motion in the yard.")
+        finally:
+            active -= 1
+
+    worker.vision.describe.side_effect = describe
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        async with running(worker):
+            await worker.submit(caption_request("older"))
+            assert await asyncio.wait_for(started.get(), 1) is False
+            await worker.submit(on_demand_request("free-slot"))
+            assert await asyncio.wait_for(started.get(), 1) is True
+            await worker.submit(caption_request("newer"))
+            assert await asyncio.wait_for(started.get(), 1) is False
+            await worker.submit(on_demand_request("contention"))
+            assert await asyncio.wait_for(started.get(), 1) is True
+            assert await asyncio.wait_for(started.get(), 1) is False
+            finish_captions.set()
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (4, 0)
+    [pause] = [line for line in caplog.messages if line.startswith("Paused caption")]
+    assert "event=newer cam=cam-newer for on-demand summary event=contention" in pause
+    assert worker._post_json_callback.await_count == worker._post_ram_callback.await_count == 2
 
 
 async def test_waiting_caption_leaves_worker_available_for_speech(worker):

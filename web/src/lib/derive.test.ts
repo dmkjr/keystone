@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
+  captionLatencies,
   countCategories,
   deriveCameras,
   deriveServices,
@@ -44,6 +45,18 @@ describe("formatters", () => {
     expect(fmtLatency(4210)).toBe("4.2s")
     expect(fmtRelative(1000, 19_000)).toBe("18s ago")
     expect(fmtRelative(0, 1)).toBe("—")
+  })
+})
+
+describe("captionLatencies", () => {
+  it("ignores events whose caption Keystone skipped", () => {
+    const feed: FeedEvent[] = [
+      { kind: "caption", elapsedMs: 300, captionSkipped: "object_type" },
+      { kind: "caption", elapsedMs: 9000 },
+      { kind: "speechToText", elapsedMs: 5000 },
+    ]
+    expect(captionLatencies({}, feed)).toEqual({ avg: 9000, last: 9000 })
+    expect(captionLatencies({}, [feed[0]])).toEqual({ avg: 0, last: 0 })
   })
 })
 
@@ -397,7 +410,167 @@ describe("services", () => {
     expect(service("vision", {}, [])).toMatchObject({
       tone: "off",
       state: "Disabled",
-      disabledHint: "vision.provider, base_url, model",
+      disabledHint: "vision.provider, base_url, model (or provider: openvino)",
+    })
+  })
+
+  it("shows the built-in OpenVINO caption model, its device and download progress", () => {
+    const base = { provider: "openvino", model: "qwen3-vl-4b", baseUrl: "", frameLayout: "strip" }
+    const local = {
+      model: "qwen3-vl-4b",
+      label: "Qwen3-VL 4B",
+      requestedDevice: "AUTO:GPU,CPU",
+      sizeBytes: 3_110_000_000,
+      repo: "OpenVINO/Qwen3-VL-4B-Instruct-int4-ov",
+      revision: "3ffb805d1a2b",
+    }
+    const downloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "downloading", downloadedBytes: 1_555_000_000 } },
+      worker: {},
+    }, [])
+    expect(downloading).toMatchObject({ tone: "info", state: "Downloading", headline: "Qwen3-VL 4B" })
+    expect(downloading.progress).toMatchObject({ label: "Downloading caption model", pct: 50 })
+    expect(downloading.error).toBeUndefined()
+
+    const ready = service("vision", {
+      vision: { ...base, ready: true, local: { ...local, state: "ready", device: "GPU", loadSeconds: 41.2 } },
+      worker: {},
+    }, [])
+    expect(ready).toMatchObject({ tone: "ok", state: "Ready", headlineMono: false })
+    expect(ready.headlineSub).toMatch(/^int4 · /)
+    expect(ready.chips[0]).toMatchObject({ label: "OpenVINO · GPU", tone: "info" })
+    expect(ready.rows.map((r) => r.label)).toEqual(["Latency", "Load time", "Revision"])
+    expect(ready.progress).toBeUndefined()
+
+    const cpu = service("vision", {
+      vision: {
+        ...base,
+        ready: true,
+        local: { ...local, state: "ready", device: "CPU", fallbackReason: "GPU: RuntimeError: out of memory" },
+      },
+      worker: {},
+    }, [])
+    expect(cpu.chips[0]).toMatchObject({ label: "OpenVINO · CPU", tone: "warn" })
+    expect(cpu.chips[0].title).toContain("Requested AUTO:GPU,CPU: GPU: RuntimeError")
+
+    const error = "RuntimeError: qwen3-vl-4b: config.json is missing and vision.auto_download is off"
+    const failed = service("vision", {
+      vision: { ...base, ready: false, lastError: error, local: { ...local, state: "failed", lastError: error } },
+      worker: {},
+    }, [])
+    expect(failed).toMatchObject({ tone: "error", state: "Failing", error, errorLabel: "Caption model error" })
+
+    // Each failed caption leaves the model idle until the next one reloads it: a streak is still Failing.
+    const reloading = service("vision", {
+      vision: { ...base, ready: false, local: { ...local, state: "idle" } },
+      worker: { completed: 1, failed: 3, captionConsecutiveFailed: 3, captionLastError: "RuntimeError: decoder exploded" },
+    }, [])
+    expect(reloading).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 caption jobs failed in a row" })
+  })
+
+  it("puts the caption model's run health on the vision card", () => {
+    const inference = {
+      "vlm:qwen3-vl-2b": { runs: 4, failures: 0 },
+      "clip:vision": { runs: 9, failures: 0 },
+    } as unknown as KeystoneStatus["inference"]
+    expect(modelsFor("vision", inference).map(([label]) => label)).toEqual(["vlm:qwen3-vl-2b"])
+  })
+
+  it("shows the last Protect Face Recognition setting separately from model readiness", () => {
+    const faces = { enabled: true, ready: true, nativeProtect: true }
+    const reportedAt = Date.UTC(2025, 0, 1, 12)
+    const off = service("faces", {
+      faces,
+      aiport: { enabled: true, connected: true, totalFaces: 2 },
+      control: { protectAiSettings: { faceRecognition: false }, protectFaceRecognitionUpdatedAtMs: reportedAt },
+    })
+    expect(off.state).toBe("Ready")
+    expect(off.noticeLabel).toBe("Protect last reported AI Key Face Recognition off")
+    expect(off.rows).toContainEqual({ label: "AI Key setting in Protect", value: "Off" })
+    expect(off.rows).toContainEqual({ label: "Last reported", value: new Date(reportedAt).toLocaleString() })
+
+    const on = service("faces", { faces, control: { protectAiSettings: { faceRecognition: true } } })
+    expect(on.rows).toContainEqual({ label: "AI Key setting in Protect", value: "On" })
+    expect(on.rows.some((row) => row.label === "Last reported")).toBe(false)
+    expect(on.notice).toBeUndefined()
+
+    const unknown = service("faces", { faces })
+    expect(unknown.rows).toContainEqual({ label: "AI Key setting in Protect", value: "Not reported" })
+    expect(unknown.notice).toBeUndefined()
+  })
+
+  it("hides the AI Key Face Recognition diagnostic for a standalone AI Port", () => {
+    const status: KeystoneStatus = {
+      faces: { enabled: true, ready: true, nativeProtect: true },
+      aiport: { enabled: true, connected: true, totalFaces: 2 },
+      control: { enabled: false },
+    }
+    const standalone = service("faces", status)
+    const withOldSetting = service("faces", {
+      ...status,
+      control: {
+        enabled: false,
+        protectAiSettings: { faceRecognition: false },
+        protectFaceRecognitionUpdatedAtMs: Date.UTC(2025, 0, 1, 12),
+      },
+    })
+    for (const face of [standalone, withOldSetting]) {
+      expect(face.state).toBe("Ready")
+      expect(face.rows.map((row) => row.label)).toEqual(["Matched"])
+      expect(face.noticeLabel).toBeUndefined()
+    }
+  })
+
+  describe("License plates", () => {
+    const lpr = { ...status.lpr, enabled: true, ready: true, nativeProtect: true }
+    const control = { enabled: true, protectVersion: "7.4.114", protectAiSettings: { lpr: false } }
+    const controlOn = { ...control, protectAiSettings: { lpr: true } }
+
+    it("warns when Protect reports License Plate Recognition off for a ready AI Key", () => {
+      const off = service("lpr", { lpr, control })
+      const on = service("lpr", { lpr, control: controlOn })
+
+      expect(off).toMatchObject({
+        title: "License plates",
+        tone: "warn",
+        state: "Off in Protect",
+        headline: on.headline,
+        chips: on.chips,
+        rows: on.rows,
+        noticeLabel: "Disabled in UniFi Protect",
+      })
+      expect(off.notice).toContain("Legacy Camera Enhancement → License Plate Recognition")
+      expect(off.notice).toContain("All Motion")
+    })
+
+    it("shows Ready without a notice when Protect enables License Plate Recognition", () => {
+      const on = service("lpr", { lpr, control: controlOn })
+      expect(on).toMatchObject({ tone: "ok", state: "Ready" })
+      expect(on.noticeLabel).toBeUndefined()
+      expect(on.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["setting unreported", { control: { ...control, protectAiSettings: {} } }, "Ready"],
+      ["control disabled", { control: { ...control, enabled: false } }, "Ready"],
+      ["native Protect disabled", { lpr: { ...lpr, nativeProtect: false } }, "Ready"],
+      ["LPR disabled", { lpr: { ...lpr, enabled: false } }, "Off"],
+      ["model loading", { lpr: { ...lpr, ready: false } }, "Loading"],
+      ["model load error", { lpr: { ...lpr, ready: false, lastError: "Model load failed" } }, "Error"],
+    ] satisfies [string, KeystoneStatus, string][])("preserves the card with %s", (_case, overrides, state) => {
+      const card = service("lpr", { lpr, control, ...overrides })
+      expect(card.state).toBe(state)
+      expect(card.notice).toBeUndefined()
+    })
+
+    it.each([
+      ["Degraded", { failing: false, consecutiveFailures: 1 }],
+      ["Failing", { failing: true, consecutiveFailures: 3 }],
+    ] as const)("keeps the Protect notice when inference is %s", (state, health) => {
+      const card = service("lpr", { lpr, control, inference: { "lpr:detector": health } })
+      expect(card.state).toBe(state)
+      expect(card.noticeLabel).toBe("Disabled in UniFi Protect")
+      expect(card.notice).toContain("All Motion")
     })
   })
 

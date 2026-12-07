@@ -8,6 +8,7 @@ import type {
   KeystoneStatus,
   PairedCamera,
   PlateRead,
+  VisionLocalStatus,
   WorkerStatus,
 } from "@/lib/types"
 
@@ -69,7 +70,7 @@ export type ServiceId =
 export const FACE_REJECT_HINTS: Record<string, string> = {
   blurry: "Sharpness below faces.min_sharpness (Laplacian variance of the native-resolution face crop)",
   small: "Face box smaller than faces.min_face_px (source pixels)",
-  low_score: "SCRFD confidence below faces.min_det_score",
+  low_score: "Face detector confidence below faces.min_det_score",
   profile: "Head turn exceeded faces.max_yaw (near-profile angle)",
   yaw: "Head turn exceeded faces.max_yaw (near-profile angle)",
 }
@@ -178,6 +179,7 @@ const MODEL_LABELS: Record<string, string> = {
   faceEnhancer: "Face enhancer",
   sttEncoder: "Whisper encoder",
   sttDecoder: "Whisper decoder",
+  visionCaptioner: "Caption model",
 }
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
@@ -579,6 +581,7 @@ export function captionLatencies(worker: WorkerStatus, events: FeedEvent[]): { a
     .filter(
       (e) =>
         !["speechtotext", "stt", "audio"].includes(str(e?.type || e?.kind).toLowerCase()) &&
+        !e?.captionSkipped &&
         num(e?.elapsedMs) > 0,
     )
     .map((e) => num(e.elapsedMs))
@@ -750,10 +753,51 @@ export function deriveServices(
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
   const authError = errorText(vis.lastError)
-  const visionFailing = vis.ready === false || streak >= JOB_FAILING_AFTER
+  const local = vis.local ? obj<VisionLocalStatus>(vis.local) : undefined
+  const localState = str(local?.state)
+  // The built-in model downloading or compiling is progress, not a failure.
+  const localStarting = Boolean(local) && ["idle", "downloading", "loading"].includes(localState)
+  // A failed caption leaves the model idle until the next one reloads it, so a streak still counts.
+  const visionFailing = (!localStarting && vis.ready === false) || streak >= JOB_FAILING_AFTER
   const legacyProtect = isPre74Protect(ctrl.protectVersion)
   const protectAiSummaryOff =
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
+  const localDevice = str(local?.device).toUpperCase()
+  const localFellBack = Boolean(local?.fallbackReason) && localDevice === "CPU"
+  const localProvider = localDevice ? `OpenVINOExecutionProvider(${localDevice})` : "OpenVINO"
+  const localChip: Chip = {
+    label: providerLabel(localProvider),
+    tone: localFellBack ? "warn" : providerIsHardware(localProvider) ? "info" : "neutral",
+    ...(local?.fallbackReason
+      ? { title: `Requested ${str(local.requestedDevice)}: ${str(local.fallbackReason)}` }
+      : {}),
+  }
+  const localSub =
+    localState === "ready"
+      ? local?.repo ? `int4 · ${fmtBytes(local.sizeBytes)}` : "Local folder"
+      : localState === "downloading"
+        ? "Downloading model"
+        : localState === "loading"
+          ? "Compiling for the device"
+          : localState === "failed"
+            ? "Failed to load"
+            : "Loads on first caption"
+  const localRows: Row[] = local
+    ? [
+        ...(local.loadSeconds != null
+          ? [{ label: "Load time", value: fmtLatency(num(local.loadSeconds) * 1000) }]
+          : []),
+        ...(local.revision ? [{ label: "Revision", value: str(local.revision), title: str(local.repo) }] : []),
+      ]
+    : []
+  const localProgress: ServiceView["progress"] =
+    localState === "downloading" && num(local?.sizeBytes) > 0
+      ? {
+          label: "Downloading caption model",
+          detail: `${fmtBytes(local?.downloadedBytes ?? 0)} of ${fmtBytes(local?.sizeBytes)}`,
+          pct: Math.min(100, Math.round((num(local?.downloadedBytes) / num(local?.sizeBytes)) * 100)),
+        }
+      : undefined
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -761,22 +805,25 @@ export function deriveServices(
       ? { tone: "off" as const, state: "Disabled" }
       : visionFailing
         ? { tone: "error" as const, state: "Failing" }
-        : wActive > 0
+        : localState === "downloading" || localState === "loading"
+          ? { tone: "info" as const, state: localState === "downloading" ? "Downloading" : "Loading" }
+          : wActive > 0
           ? { tone: "info" as const, state: "Running" }
           : { tone: "ok" as const, state: "Ready" }),
     ...(vOn && authError
-      ? { error: authError, errorLabel: "Vision backend error" }
+      ? { error: authError, errorLabel: local ? "Caption model error" : "Vision backend error" }
       : vOn && streak > 0 && str(wrk.captionLastError)
         ? {
             error: str(wrk.captionLastError),
             errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
           }
         : {}),
-    headline: vOn ? vModel : undefined,
-    headlineMono: true,
+    headline: vOn ? (local ? str(local.label) || vModel : vModel) : undefined,
+    headlineSub: vOn && local ? localSub : undefined,
+    headlineMono: !local,
     chips: vOn
       ? [
-          { label: vProvider, tone: "neutral" },
+          local ? localChip : { label: vProvider, tone: "neutral" as const },
           ...(layout ? [{ label: layout, tone: "info" as const }] : []),
           ...(protectAiSummaryOff
             ? [
@@ -791,7 +838,10 @@ export function deriveServices(
             : []),
         ]
       : [],
-    rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
+    rows: vOn
+      ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }, ...localRows]
+      : [],
+    progress: vOn ? localProgress : undefined,
     stats: vOn
       ? [
           { label: "Active", value: fmtInt(wActive), tone: wActive > 0 ? "info" : undefined },
@@ -800,7 +850,7 @@ export function deriveServices(
           { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
         ]
       : undefined,
-    disabledHint: vOn ? undefined : "vision.provider, base_url, model",
+    disabledHint: vOn ? undefined : "vision.provider, base_url, model (or provider: openvino)",
     raw: { ...vis, worker: wrk },
   }
 
@@ -862,6 +912,21 @@ export function deriveServices(
   // Face recognition
   const gallery = obj<NonNullable<NonNullable<KeystoneStatus["faces"]>["gallery"]>>(fc.gallery)
   const rejections = collectFaceRejections(status, feed)
+  const showAiKeyFaceSetting = ctrlEnabled && fc.nativeProtect === true
+  const protectFace = ctrl.protectAiSettings?.faceRecognition
+  const protectFaceReportedAt = ctrl.protectFaceRecognitionUpdatedAtMs
+  const faceRows = [
+    { label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` },
+  ]
+  if (showAiKeyFaceSetting) {
+    faceRows.push({
+      label: "AI Key setting in Protect",
+      value: protectFace === undefined ? "Not reported" : protectFace ? "On" : "Off",
+    })
+    if (protectFaceReportedAt) {
+      faceRows.push({ label: "Last reported", value: new Date(protectFaceReportedAt).toLocaleString() })
+    }
+  }
   const faces: ServiceView = {
     id: "faces",
     title: "Face recognition",
@@ -880,7 +945,13 @@ export function deriveServices(
           ...(fc.detector ? [{ label: [fc.detector, fc.recognizer].filter(Boolean).join(" + "), tone: "neutral" as const }] : []),
         ]
       : [],
-    rows: fc.enabled ? [{ label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` }] : [],
+    rows: fc.enabled ? faceRows : [],
+    ...(fc.enabled && showAiKeyFaceSetting && protectFace === false
+      ? {
+          noticeLabel: "Protect last reported AI Key Face Recognition off",
+          notice: "If AI Key Face Recognition is already enabled in Protect, turn Face Recognition off, apply the change, then turn it on and apply again.",
+        }
+      : {}),
     people: fc.enabled
       ? Object.entries(obj<Record<string, number>>(gallery.perPerson)).map(([name, refs]) => ({ name, refs: num(refs) }))
       : undefined,
@@ -897,13 +968,17 @@ export function deriveServices(
   const [detShort, detFull] = shortModel(lpr.detector)
   const [ocrShort, ocrFull] = shortModel(lpr.ocr)
   const platesRead = num(lpr.platesRecognized, num(lpr.aiKeyPlates))
+  const lprOffInProtect =
+    Boolean(lpr.enabled) && ctrlEnabled && lpr.nativeProtect === true && ctrl.protectAiSettings?.lpr === false
   const plates: ServiceView = {
     id: "lpr",
     title: "License plates",
     ...(!lpr.enabled
       ? { tone: "off" as const, state: "Off" }
       : lpr.ready
-        ? { tone: "ok" as const, state: "Ready" }
+        ? lprOffInProtect
+          ? { tone: "warn" as const, state: "Off in Protect" }
+          : { tone: "ok" as const, state: "Ready" }
         : lpr.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Loading" }),
@@ -923,6 +998,12 @@ export function deriveServices(
         ]
       : [],
     disabledHint: lpr.enabled ? undefined : "lpr.enabled: true",
+    ...(lpr.ready && lprOffInProtect
+      ? {
+          noticeLabel: "Disabled in UniFi Protect",
+          notice: "Protect reports License Plate Recognition off for the AI Key, so plates Keystone reads won't appear in Protect. On G4/G5 cameras, enable Legacy Camera Enhancement → License Plate Recognition. On Protect 7.4, also turn on All Motion for at least one camera under Legacy Camera Enhancement.",
+        }
+      : {}),
     error: errorText(lpr.lastError),
     raw: status.lpr ?? {},
   }
@@ -996,6 +1077,7 @@ export function deriveServices(
 /** Which ONNX session labels (by prefix) belong to each service. */
 export const SERVICE_MODELS: Partial<Record<ServiceId, string[]>> = {
   aiport: ["aiport:"],
+  vision: ["vlm:"],
   search: ["clip:"],
   faces: ["face:"],
   lpr: ["lpr"],

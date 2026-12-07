@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -759,6 +760,7 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     cfg.controller.host = "127.0.0.1"
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.stt.enabled = True
+    cfg.faces.enabled = True
     cfg.vision.provider = "ollama"
     cfg.vision.model = "qwen3.5:9b"
     cfg.resolve_defaults()
@@ -808,10 +810,15 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     stt_warnings = [r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]
     assert len(stt_warnings) == 1
     assert "Basic Understanding" in stt_warnings[0].message
+    assert "Protect reports Face Recognition off" in caplog.text
+    assert ctrl.protect_face_recognition_updated_at_ms is not None
 
     # Repeated enableSTT=false pushes do not spam the warning log.
     assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
     assert len([r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]) == 1
+
+    assert caplog.text.count("Protect reports Face Recognition off") == 1
+    face_updated_at = ctrl.protect_face_recognition_updated_at_ms
 
     # Syncing modelMode="basic" is acknowledged and must not clobber enable* settings.
     assert await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"}) == {
@@ -819,6 +826,8 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     }
     assert ctrl.protect_ai_settings["stt"] is False
     assert ctrl.protect_ai_settings["ram"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is False
+    assert ctrl.protect_face_recognition_updated_at_ms == face_updated_at
 
     # Deep mode is rejected cleanly because Keystone stays in Basic Understanding.
     with pytest.raises(CommandError) as exc_info:
@@ -845,6 +854,7 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     runtime.store = store
     runtime.control = ctrl
     status = runtime.get_status()
+    assert status["control"]["protectFaceRecognitionUpdatedAtMs"] == face_updated_at
     assert status["control"]["protectAiSettings"]["stt"] is False
     assert status["control"]["protectAiSettings"]["aiSummary"] is False
     assert status["stt"]["protectEnabled"] is False
@@ -852,12 +862,14 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
 
     # Turning both on in Protect clears the disabled flags.
     caplog.clear()
-    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True})
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True, "enableFaceRecognize": True})
     await ctrl._dispatch_command(
         "recognizeKeyFrames",
         {"camera": "cam1", "event": "ev2", "ramType": "video", "postVLM": True},
     )
     assert ctrl.protect_ai_settings["stt"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is True
+    assert "Protect reports Face Recognition on" in caplog.text
     assert ctrl.protect_ai_settings["aiSummary"] is True
     assert any("enableSTT=true" in r.message for r in caplog.records)
     assert any("postVLM=true" in r.message for r in caplog.records)
@@ -910,17 +922,130 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
         },
     )
 
+    old_generation = ctrl._adoption_generation
+    old_epoch = ctrl._state_epoch
     resp = await ctrl._http_adopt(readopt_req)
     assert resp.status == 200
     assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
 
     ctrl._time_sync_id = "ts-readopt"
     ctrl._pending_token = "new-tok"
     await ctrl._handle_response({"id": "ts-readopt", "errorCode": 0}, {})
     assert store.adopted is True
     assert ctrl.protect_ai_settings == {}
+    assert ctrl._state_epoch == old_epoch  # Re-adoption invalidates the generation, not the epoch.
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableFaceRecognize": True},
+            old_epoch,
+            old_generation,
+        )
+    assert exc.value.code == 409
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
+    assert "protectFaceRecognitionUpdatedAtMs" not in DeviceStateStore(cfg.state_dir).state
     await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
     assert ctrl.protect_ai_settings == {}
+
+
+@pytest.mark.parametrize(
+    ("enabled", "native_protect"),
+    [(True, True), (False, True), (True, False)],
+    ids=["ai-key-uploads", "disabled", "captions-only"],
+)
+async def test_protect_lpr_logs_transitions_only_for_ai_key_uploads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, enabled: bool, native_protect: bool
+):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    cfg.lpr.enabled = enabled
+    cfg.lpr.native_protect = native_protect
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    caplog.set_level("INFO", logger="keystone.control")
+
+    warning = ("WARNING", "Protect reports License Plate Recognition disabled (enableLprRecognize=false)")
+    recovery = ("INFO", "Protect enabled License Plate Recognition (enableLprRecognize=true)")
+    for value, expected in (
+        (True, None),
+        (False, warning),
+        (False, None),
+        (True, recovery),
+        (True, None),
+        (False, warning),
+    ):
+        caplog.clear()
+        push = {"enableLprRecognize": value}
+        assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+        records = [
+            record for record in caplog.records
+            if record.name == "keystone.control" and "License Plate Recognition" in record.message
+        ]
+        if expected is None or not (enabled and native_protect):
+            assert not records
+        else:
+            level, message = expected
+            assert len(records) == 1
+            assert records[0].levelname == level
+            assert records[0].message.startswith(message)
+
+
+@pytest.mark.parametrize(
+    ("platform", "load1", "memory_reading", "expected_cpu", "expected_memory"),
+    [
+        pytest.param("linux", 1.23456, (300, 133), 0.3086, 0.5567, id="linux-fractions"),
+        pytest.param("linux", 9.0, (100, 110), 1.0, 0.0, id="linux-clamped"),
+        pytest.param("darwin", 2.0, 62.5, 0.5, 0.625, id="macos-fractions"),
+        pytest.param("darwin", -1.0, 105.5, 0.0, 1.0, id="macos-clamped"),
+    ],
+)
+async def test_system_metrics_reports_fractions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    load1: float,
+    memory_reading: float | tuple[int, int],
+    expected_cpu: float,
+    expected_memory: float,
+):
+    import keystone.control as control_mod
+
+    cfg = Config(state_dir=tmp_path / "state")
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=dict,
+    )
+    monkeypatch.setattr(control_mod, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        control_mod, "os", SimpleNamespace(getloadavg=lambda: (load1, 0, 0), cpu_count=lambda: 4)
+    )
+    if isinstance(memory_reading, tuple):
+        total, available = memory_reading
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text(f"MemTotal: {total} kB\nMemAvailable: {available} kB\n")
+        monkeypatch.setattr(
+            control_mod, "Path", lambda path: meminfo if path == "/proc/meminfo" else Path(path)
+        )
+    else:
+        monkeypatch.setattr(control_mod, "memory_percent", lambda: memory_reading)
+
+    result = await ctrl._dispatch_command("systemMetrics", {})
+    metrics = result["systemMetrics"]
+    assert [metric["name"] for metric in metrics] == ["CPU", "Memory", "GPU", "PsqlUsage"]
+    values = [metric["value"] for metric in metrics]
+    assert all(type(value) in (int, float) and 0 <= value <= 1 for value in values)
+    assert values == [expected_cpu, expected_memory, 0.0, 0.0]
 
 
 async def test_factory_reset_command_clears_adoption_state(tmp_path: Path):
@@ -1662,3 +1787,131 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
     await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
     assert fake.aiport is not None
     assert order[0] == "aiport"
+
+
+def _make_pg_sync_control(tmp_path: Path) -> ControlService:
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    return ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+
+async def test_sync_postgres_password_uses_set_role_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(return_value=(0, ""))
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("pa'ss")
+
+    assert run_sql.await_count == 1
+    sql = run_sql.await_args_list[0].args[2]
+    assert "\\set VERBOSITY verbose\n" in sql
+    assert 'SET ROLE "unifi-protect";\n' in sql
+    assert "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'pa''ss';\n" in sql
+    assert sql.endswith("RESET ROLE;\n")
+
+
+async def test_sync_postgres_password_falls_back_on_sqlstate_42501(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"\nLOCATION: guc.c'),
+            (0, ""),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    await ctrl._sync_postgres_password("rotated-secret")
+
+    assert run_sql.await_count == 2
+    assert 'SET ROLE "unifi-protect";\n' in run_sql.await_args_list[0].args[2]
+    assert (
+        run_sql.await_args_list[1].args[2]
+        == "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'rotated-secret';\n"
+    )
+
+
+async def test_sync_postgres_password_does_not_retry_non_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    run_sql = AsyncMock(
+        return_value=(2, "psql: error: connection to server failed: Connection refused")
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with pytest.raises(CommandError, match="exited 2"):
+        await ctrl._sync_postgres_password("secret-pw")
+
+    assert run_sql.await_count == 1
+
+
+async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    ctrl = _make_pg_sync_control(tmp_path)
+    secret = "s'ecret-999"
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"'),
+            (1, f"ERROR:  permission denied for ALTER ROLE 's''ecret-999' ({secret})"),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
+
+    with caplog.at_level("WARNING"), pytest.raises(CommandError, match="exited 1"):
+        await ctrl._sync_postgres_password(secret)
+
+    assert run_sql.await_count == 2
+    assert secret not in caplog.text
+    assert "s''ecret-999" not in caplog.text
+    assert "<redacted>" in caplog.text
+
+
+async def test_review_runtime_stop_retries_search_after_cancelled_management_cleanup():
+    search = SimpleNamespace(stop=AsyncMock())
+    cleanup_entered = asyncio.Event()
+
+    async def hold_cleanup():
+        cleanup_entered.set()
+        await asyncio.Future()
+
+    runtime = SimpleNamespace(
+        discovery=None,
+        aiport=None,
+        control=None,
+        search=search,
+        worker=None,
+        _mgmt_runner=SimpleNamespace(cleanup=hold_cleanup),
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=SimpleNamespace(close=AsyncMock()),
+        stt=None,
+        notifier=SimpleNamespace(close=AsyncMock()),
+        history=SimpleNamespace(close=lambda: None),
+    )
+    stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
+    await asyncio.wait_for(cleanup_entered.wait(), 1)
+    stopped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopped
+
+    # Retry even if cleanup failed, then ensure repeated stops cannot lose or stop search twice.
+    runtime._mgmt_runner.cleanup = AsyncMock()
+    retained = runtime.search is search
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    await KeystoneRuntime.stop(runtime)  # type: ignore[arg-type]
+    assert retained
+    search.stop.assert_awaited_once()
+    assert runtime.search is None

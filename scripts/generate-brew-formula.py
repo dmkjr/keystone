@@ -22,6 +22,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/seeARMS/keystone"
+HOMEPAGE = "https://keystone.armstr.ng"
 PYPI = "https://pypi.org/simple"
 MACOS = "15_0"
 
@@ -97,7 +98,7 @@ class Keystone < Formula
   include Language::Python::Virtualenv
 
   desc "Local AI Key and virtual AI Port for UniFi Protect"
-  homepage "{REPO}"
+  homepage "{HOMEPAGE}"
   url "{url}"
   sha256 "{digest}"
   license "Apache-2.0"
@@ -178,10 +179,9 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("Formula/keystone.rb"))
     args = parser.parse_args()
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    version = project["project"]["version"]
     brand = (ROOT / "src/keystone/brand.py").read_text().splitlines()
-    if args.tag != f"v{version}" or f'APP_VERSION = "{version}"' not in brand:
-        parser.error("The tag must match pyproject.toml and src/keystone/brand.py.")
+    if f'APP_VERSION = "{args.tag.removeprefix("v")}"' not in brand:
+        parser.error("The tag must match APP_VERSION in src/keystone/brand.py.")
     url = args.source_url or f"{REPO}/archive/refs/tags/{args.tag}.tar.gz"
     if not url.startswith(("https://", "file://")):
         parser.error("The source archive must use HTTPS or a local file URI.")

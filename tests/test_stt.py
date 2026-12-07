@@ -188,11 +188,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert cfg.stt.backend == "onnx"
     assert cfg.stt.model == "whisper-base"
     assert cfg.stt.quantization == "int8"
+    assert cfg.stt.cuda_encoder is False
     assert cfg.stt.model_dir == str(cfg.state_dir / "models" / "whisper-base")
 
     yaml_file = tmp_path / "c.yaml"
     yaml_file.write_text(
-        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n  threads: 3\n"
+        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n"
+        "  threads: 3\n  cuda_encoder: true\n"
         % (tmp_path / "s2"),
         encoding="utf-8",
     )
@@ -205,11 +207,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert loaded.stt.model == "whisper-tiny"
     assert loaded.stt.language == "en"
     assert loaded.stt.threads == 3
+    assert loaded.stt.cuda_encoder is True
     assert loaded.stt.model_dir.endswith("models/whisper-tiny")
 
     monkeypatch.setenv("KEYSTONE_STT_ENABLED", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL", "whisper-small")
     monkeypatch.setenv("KEYSTONE_STT_QUANTIZATION", "fp32")
+    monkeypatch.setenv("KEYSTONE_STT_CUDA_ENCODER", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL_DIR", str(tmp_path / "wm"))
     monkeypatch.setenv("KEYSTONE_STT_AUTO_DOWNLOAD", "0")
     monkeypatch.setenv("KEYSTONE_STT_LANGUAGE", "de")
@@ -220,6 +224,7 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert env_cfg.stt.enabled is False
     assert env_cfg.stt.model == "whisper-small"
     assert env_cfg.stt.quantization == "fp32"
+    assert env_cfg.stt.cuda_encoder is False
     assert env_cfg.stt.model_dir == str(tmp_path / "wm")
     assert env_cfg.stt.auto_download is False
     assert env_cfg.stt.language == "de"
@@ -237,6 +242,12 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert oa.stt.base_url == "http://gpu:8000/v1"
     assert oa.stt.api_key == "sk-test"
     assert oa.stt.model == "Systran/faster-whisper-large-v3"  # passed through verbatim
+
+
+def test_stt_cuda_encoder_accepts_quoted_yaml_false(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text('stt:\n  cuda_encoder: "false"\n', encoding="utf-8")
+    assert load_config(path, use_env=False).stt.cuda_encoder is False
 
 
 def test_stt_config_validation_errors(tmp_path):
@@ -926,6 +937,40 @@ def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
         t._load_sync()
     assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
     assert "set stt.quantization to fp16 or fp32" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("devices", "warned"),
+    [((("CPU", "CPU"),), False), ((("CPU", "CPU"), ("GPU.0", "Intel GPU")), True)],
+)
+def test_openvino_int8_encoder_gpu_warning_needs_an_openvino_gpu(
+    tmp_path, monkeypatch, caplog, devices, warned
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone import ort_runtime
+
+    t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="int8"))
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    monkeypatch.setattr(
+        ort_runtime, "probe_openvino_status", lambda: ort_runtime.OpenVinoProbeResult(devices)
+    )
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    sessions = [RuntimeError("the graph is not acyclic"), cpu, cpu] if warned else [cpu, cpu]
+    create = Mock(side_effect=sessions)
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == stt_mod.CPU_EP
+    first_provider = create.call_args_list[0].kwargs["providers"][0]
+    assert first_provider == (stt_mod.OPENVINO_EP if warned else stt_mod.CPU_EP)
+    assert ("set stt.quantization to fp16 or fp32" in caplog.text) is warned
 
 
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):

@@ -1128,12 +1128,12 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
     return _parse_sites(mapping)
 
 
-_CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint")
+CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint")
 # Console-addressing fields an overlay must not change for a site whose
 # credentials come from config.yaml: the key would follow the new host, and
 # trusted_peers is the adoption allowlist itself — widening it decides who may
 # adopt the site, so it stays pinned to the file too.
-_ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases", "trusted_peers")
+ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases", "trusted_peers")
 
 
 def merge_site_mappings(
@@ -1161,10 +1161,10 @@ def merge_site_mappings(
         key = str(site_id).strip().lower()
         target = merged.setdefault(key, {})
         patch = dict(entry)
-        if any(target.get(f) for f in _CREDENTIAL_FIELDS):
-            for field in _ADDRESS_FIELDS:
+        if any(target.get(f) for f in CREDENTIAL_FIELDS):
+            for field in ADDRESS_FIELDS:
                 patch.pop(field, None)
-        for field in _CREDENTIAL_FIELDS:
+        for field in CREDENTIAL_FIELDS:
             # Credentials only ever come from the config file.
             patch.pop(field, None)
         target.update(patch)
@@ -1185,10 +1185,10 @@ def sanitize_sites_overlay(
         if not isinstance(entry, dict):
             continue
         key = str(site_id).strip().lower()
-        kept = {k: v for k, v in entry.items() if k not in _CREDENTIAL_FIELDS}
+        kept = {k: v for k, v in entry.items() if k not in CREDENTIAL_FIELDS}
         base_entry = base.get(key) if isinstance(base, dict) else None
-        if isinstance(base_entry, dict) and any(base_entry.get(f) for f in _CREDENTIAL_FIELDS):
-            for field in _ADDRESS_FIELDS:
+        if isinstance(base_entry, dict) and any(base_entry.get(f) for f in CREDENTIAL_FIELDS):
+            for field in ADDRESS_FIELDS:
                 kept.pop(field, None)
         if kept:
             cleaned[key] = kept

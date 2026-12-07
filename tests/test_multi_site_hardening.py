@@ -1109,3 +1109,25 @@ async def test_dashboard_only_site_can_still_set_trusted_peers(tmp_path):
         0, result={"sites": {"beta": {"trusted_peers": ["172.16.0.0/20"]}}}
     )
     assert (await handler(req)).status == 200
+
+
+# ============================================================ round 12 (1 low)
+
+
+def test_put_guard_uses_the_same_field_tuples_as_the_merge():
+    """The PUT guard must not drift from what merge_site_mappings strips."""
+    from keystone.config import ADDRESS_FIELDS, CREDENTIAL_FIELDS
+
+    assert "trusted_peers" in ADDRESS_FIELDS
+    assert set(ADDRESS_FIELDS) == {"controller_host", "controller_ips", "aliases", "trusted_peers"}
+    assert set(CREDENTIAL_FIELDS) == {"api_key", "api_fingerprint", "media_fingerprint"}
+
+    # web_ui must consume them rather than restating the lists.
+    import inspect
+
+    from keystone import web_ui
+
+    source = inspect.getsource(web_ui)
+    assert "for secret in CREDENTIAL_FIELDS" in source
+    assert "for field in ADDRESS_FIELDS" in source
+    assert '"controller_ips", "aliases", "trusted_peers"' not in source

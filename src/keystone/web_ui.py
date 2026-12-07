@@ -32,6 +32,8 @@ from aiohttp.typedefs import Handler
 from .auth import AuthRateLimiter, normalize_ip
 from .brand import APP_NAME
 from .config import (
+    ADDRESS_FIELDS,
+    CREDENTIAL_FIELDS,
     Config,
     _merge_dict,
     merge_site_mappings,
@@ -478,7 +480,9 @@ def create_status_app(
             # Credentials are never accepted from the browser: per-site keys and
             # pins belong in config.yaml, and accepting them here would both store
             # them in the overlay and echo them back through the site list.
-            for secret in ("api_key", "api_fingerprint", "media_fingerprint"):
+            # Imported from config so this guard cannot drift from the fields
+            # merge_site_mappings strips.
+            for secret in CREDENTIAL_FIELDS:
                 if secret in entry:
                     raise web.HTTPBadRequest(
                         text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
@@ -486,14 +490,11 @@ def create_status_app(
                     )
             # A site defined in config.yaml carries its credentials from there.
             # Repointing it at a different console through the dashboard would
-            # send that key (and its pin) to a host the browser chose.
+            # send that key (and its pin) to a host the browser chose, and
+            # widening trusted_peers would change who may adopt it.
             file_entry = config.sites_file_mapping.get(str(site_id).strip().lower()) or {}
-            if (
-                file_entry.get("api_key")
-                or file_entry.get("api_fingerprint")
-                or file_entry.get("media_fingerprint")
-            ):
-                for field in ("controller_host", "controller_ips", "aliases", "trusted_peers"):
+            if any(file_entry.get(f) for f in CREDENTIAL_FIELDS):
+                for field in ADDRESS_FIELDS:
                     if field in entry and entry[field] != file_entry.get(field):
                         raise web.HTTPBadRequest(
                             text=f"sites.{site_id}.{field} cannot be changed from the dashboard "

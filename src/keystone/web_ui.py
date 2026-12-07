@@ -509,6 +509,10 @@ def create_status_app(
             base_entry.update(entry)
             merged[str(site_id)] = base_entry
         candidate = Config()
+        # Carry the LIVE primary host into validation: a bare Config() defaults
+        # controller.host to 192.168.1.1, so a site pointing at the real primary
+        # would slip past the primary-host guard and overwrite its pin.
+        candidate.controller.host = config.controller.host
         _merge_dict(candidate, {"sites": merged})
         try:
             candidate.validate_sites()
@@ -537,6 +541,7 @@ def create_status_app(
             # loops would otherwise end).
             live = merge_site_mappings(config.sites_file_mapping, final)
             recheck = Config()
+            recheck.controller.host = config.controller.host  # live primary host, not the default
             _merge_dict(recheck, {"sites": live})
             try:
                 recheck.validate_sites()

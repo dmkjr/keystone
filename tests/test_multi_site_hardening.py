@@ -1313,7 +1313,12 @@ def test_put_guard_uses_the_same_field_tuples_as_the_merge():
 
     assert "trusted_peers" in ADDRESS_FIELDS
     assert set(ADDRESS_FIELDS) == {"controller_host", "controller_ips", "aliases", "trusted_peers"}
-    assert set(CREDENTIAL_FIELDS) == {"api_key", "api_fingerprint", "media_fingerprint"}
+    assert set(CREDENTIAL_FIELDS) == {
+        "api_key",
+        "api_fingerprint",
+        "media_fingerprint",
+        "control_fingerprint",
+    }
 
     # web_ui must consume them rather than restating the lists.
     import inspect
@@ -1518,3 +1523,79 @@ async def test_wrong_fingerprint_fails_closed(tmp_path):
     finally:
         await svc.stop()
         await runner.cleanup()
+
+# --- round 18 (captain security consult at 2b80685: two mediums + one low) ---
+
+
+def test_control_fingerprint_is_a_credential_field():
+    """MEDIUM 2: control_fingerprint pins a certificate; a dashboard PUT must
+    not be able to set it, so it belongs in CREDENTIAL_FIELDS."""
+    from keystone.config import CREDENTIAL_FIELDS
+
+    assert "control_fingerprint" in CREDENTIAL_FIELDS
+
+
+def test_sanitize_overlay_strips_control_fingerprint():
+    """MEDIUM 2: sanitize_sites_overlay must drop control_fingerprint from any
+    stored overlay entry (it only belongs in config.yaml)."""
+    from keystone.config import sanitize_sites_overlay
+
+    cleaned = sanitize_sites_overlay(
+        {}, {"acme": {"control_fingerprint": "ab" * 32, "enabled": True}}
+    )
+    assert "control_fingerprint" not in cleaned["acme"]
+    assert cleaned["acme"]["enabled"] is True
+
+
+def test_merge_site_mappings_drops_control_fingerprint_from_overlay():
+    """MEDIUM 2: merge_site_mappings must never let an overlay carry a
+    control_fingerprint into the live config."""
+    from keystone.config import merge_site_mappings
+
+    merged = merge_site_mappings(
+        {}, {"acme": {"control_fingerprint": "ab" * 32}}
+    )
+    assert "control_fingerprint" not in merged["acme"]
+
+
+def test_validate_sites_rejects_duplicate_hosts():
+    """LOW: two sites whose normalized controller_host is the same would share
+    one pin file and overwrite each other; validate_sites must reject that."""
+    cfg = Config(state_dir=Path("/tmp/x"))
+    cfg.controller.host = "192.168.1.1"
+    cfg.sites = {
+        "a": SiteConfig(id="a", controller_host="10.0.0.2"),
+        "b": SiteConfig(id="b", controller_host="[10.0.0.2]:7442"),
+    }
+    with pytest.raises(ValueError, match="already used"):
+        cfg.validate_sites()
+
+
+def test_validate_sites_allows_distinct_hosts():
+    """The duplicate-host guard must not reject legitimately distinct hosts."""
+    cfg = Config(state_dir=Path("/tmp/x"))
+    cfg.controller.host = "192.168.1.1"
+    cfg.sites = {
+        "a": SiteConfig(id="a", controller_host="10.0.0.2"),
+        "b": SiteConfig(id="b", controller_host="10.0.0.3"),
+    }
+    cfg.validate_sites()  # must not raise
+
+
+async def test_put_sites_rejects_site_pointing_at_live_primary_host(tmp_path):
+    """MEDIUM 1: the dashboard PUT validated against a fresh default Config(),
+    so a site pointing at the LIVE primary host slipped through and could
+    overwrite the primary's control pin after a restart."""
+    cfg = Config(state_dir=tmp_path)
+    cfg.controller.host = "10.9.8.7"  # LIVE primary host, not the 192.168.1.1 default
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    app = _sites_app(cfg)
+    handler = _route_handler(app, "PUT", "/api/sites")
+
+    req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+    req.json = lambda: asyncio.sleep(
+        0, result={"sites": {"sneaky": {"controller_host": "10.9.8.7", "enabled": True}}}
+    )
+    with pytest.raises(web.HTTPBadRequest) as excinfo:
+        await handler(req)
+    assert "primary" in str(excinfo.value.text).lower()

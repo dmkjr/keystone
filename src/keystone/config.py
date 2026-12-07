@@ -624,6 +624,7 @@ class Config:
         """Normalize sites.* entries (ids, peers, pre-known console IPs, attach MACs)."""
         from ipaddress import ip_address, ip_network
 
+        seen_hosts: dict[str, str] = {}
         for site in self.sites.values():
             if not site.id:
                 raise ValueError("sites: each entry needs a non-empty site id")
@@ -637,14 +638,21 @@ class Config:
             # primary's control pin file and overwrite it with its own
             # configured_fingerprint (load_or_pin_fingerprint writes the pin
             # for every host it serves). Refuse at validation.
-            if normalize_console_host(site.controller_host) == normalize_console_host(
-                self.controller.host
-            ):
+            normalized_host = normalize_console_host(site.controller_host)
+            if normalized_host == normalize_console_host(self.controller.host):
                 raise ValueError(
                     f"sites.{site.id}: controller_host {site.controller_host!r} resolves to the "
                     "primary controller host; a site must point at a different console so it "
                     "keeps its own control pin"
                 )
+            # Two sites on the same console host would also share one pin file
+            # and overwrite each other's pin; refuse duplicates.
+            if normalized_host in seen_hosts:
+                raise ValueError(
+                    f"sites.{site.id}: controller_host {site.controller_host!r} is already "
+                    f"used by site {seen_hosts[normalized_host]!r}; each site needs its own console"
+                )
+            seen_hosts[normalized_host] = site.id
             try:
                 site.trusted_peers = normalize_trusted_peers(site.trusted_peers)
             except ValueError as exc:
@@ -1307,7 +1315,7 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
     return _parse_sites(mapping)
 
 
-CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint")
+CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint", "control_fingerprint")
 # Console-addressing fields an overlay must not change for a site whose
 # credentials come from config.yaml: the key would follow the new host, and
 # trusted_peers is the adoption allowlist itself — widening it decides who may

@@ -1141,36 +1141,9 @@ class _FakeSession:
         return [vec.reshape(1, -1)]
 
 
-def test_probe_detects_a_self_normalizing_graph():
-    assert face_mod._graph_normalizes_input(_FakeSession(self_normalizes=True)) is True
 
 
-def test_probe_detects_a_graph_that_expects_normalized_input():
-    assert face_mod._graph_normalizes_input(_FakeSession(self_normalizes=False)) is False
 
-
-def test_probe_feeds_float32_not_float64():
-    """onnxruntime rejects a float64 tensor; the probe must not send one."""
-    session = _FakeSession(self_normalizes=False)
-    face_mod._graph_normalizes_input(session)
-    assert session.calls, "probe never ran the graph"
-    for blob in session.calls:
-        assert blob.dtype == np.float32
-
-
-def test_probe_falls_back_to_normalized_when_the_graph_cannot_run():
-    class _Broken:
-        def get_inputs(self):
-            raise RuntimeError("session gone")
-
-    # A failed probe must not raise at startup; it keeps the historical scale.
-    assert face_mod._graph_normalizes_input(_Broken()) is False
-
-
-def test_probe_rejects_an_unexpected_input_shape():
-    session = _FakeSession(self_normalizes=True, shape=[1, 3, 96, 96])
-    assert face_mod._graph_normalizes_input(session) is False
-    assert not session.calls
 
 
 def test_embedder_scales_raw_for_a_self_normalizing_graph():
@@ -1213,40 +1186,6 @@ def test_the_two_scales_are_distinguishable_on_a_real_image():
     assert not np.allclose(raw, normalized)
 
 
-def test_a_probe_that_fails_does_not_guess_the_scale():
-    """A probe that ran but blew up must fail closed, never fall back to normalized.
-
-    Guessing "normalized" for a self-normalizing graph double-normalizes every blob,
-    collapsing all embeddings toward 1.0 -- so an unknown face could match an enrolled
-    one. Refusing to identify anyone is the safe failure.
-    """
-
-    class _BrokenProbe:
-        def get_inputs(self):
-            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
-
-        def get_outputs(self):
-            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
-
-        def run(self, names, feed):
-            raise RuntimeError("provider exploded mid-probe")
-
-    with pytest.raises(RuntimeError, match="provider exploded"):
-        face_mod._graph_normalizes_input(_BrokenProbe())
-
-
-def test_an_unprobeable_session_keeps_the_historical_scale():
-    """A session that cannot be run at all is not a probe failure; it keeps the default."""
-
-    class _NoRun:
-        def get_inputs(self):
-            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
-
-        def get_outputs(self):
-            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
-
-    # No run(): nothing safe to execute, so the historical normalized scale stands.
-    assert face_mod._graph_normalizes_input(_NoRun()) is False
 
 
 def test_a_declared_scale_survives_an_unprobeable_graph():
@@ -1352,3 +1291,68 @@ def test_an_invalid_declared_scale_is_rejected():
 
     with pytest.raises(ValueError, match="input_scale"):
         face_mod._confirm_input_scale(_NoRun(), "sideways")
+
+
+def test_the_probe_runs_once_at_load_and_never_again_per_call():
+    """The probe is a load-time check, not work on the request path.
+
+    A deploy health check polls the status endpoint while the service starts. If the
+    input-scale probe ran per status call, or per embed, the CoreML session would be
+    re-run on every poll and the endpoint would never answer in time. Count the runs.
+    """
+
+    class _Counting:
+        def __init__(self):
+            self.runs = 0
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            self.runs += 1
+            # Spread the inputs apart under the raw scale, as a self-normalizing graph does.
+            img = (np.indices((112, 112)).sum(-1) % 256).astype(np.float32)
+            blob = next(iter(feed.values()))
+            if blob.max() > 1.5:
+                out = (img.reshape(-1)[:, None] % 7).astype(np.float32)
+            else:
+                out = np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)
+            return [out]
+
+    session = _Counting()
+    # One confirmation for the whole model load...
+    assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    after_load = session.runs
+
+    # ...and nothing further, however many times the scale is consulted afterwards.
+    for _ in range(25):
+        assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    assert session.runs == after_load, "the probe re-ran after load"
+
+
+def test_confirming_the_scale_is_a_cached_per_session_decision():
+    """Repeated confirmations of an already-confirmed session must not re-probe."""
+    calls = []
+
+    class _Session:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            calls.append(1)
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    session = _Session()
+    face_mod._confirm_input_scale(session, "raw")
+    after_first = len(calls)
+    assert after_first > 0, "the probe must have run at least once"
+
+    # A second confirmation of the same session answers from the cached decision.
+    face_mod._confirm_input_scale(session, "raw")
+    assert len(calls) == after_first, "the probe re-ran for an already-confirmed session"

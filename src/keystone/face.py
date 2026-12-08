@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import weakref
 import zipfile
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -1022,21 +1023,46 @@ def _probe_spreads(session: Any) -> tuple[float, float] | None:
 # the spec is authoritative, and only a confident contradiction is evidence of a wrong file.
 _PROBE_MIN_MARGIN = 0.05
 
+# The probe drives the CoreML session several times and is a load-time decision, not request
+# work, so its answer is remembered per session. Keyed on the session's own identity via a
+# weak reference so a discarded session does not pin memory or collide on a recycled id().
+_SCALE_DECISIONS: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
+
 
 def _confirm_input_scale(session: Any, declared: str) -> str:
     """Return the input scale to use, checking the graph against its declared scale.
 
     The scale comes from ``FaceModelSpec.input_scale``; the probe only confirms it. A graph
     that cannot be probed keeps its declaration, which is known-correct for every model
-    Keystone ships. A probe that runs and either fails or disagrees with the declaration by
-    less than the margin means the file is not what its sha256 says it is, or the export
-    changed -- and guessing is the one answer with a safety consequence: feeding a
-    self-normalizing graph a normalized blob double-normalizes it, collapsing every
-    embedding toward 1.0 so an unknown face can match an enrolled one. So this raises, and
-    the recognizer stays unloaded rather than mis-identifying people.
+    Keystone ships -- the model directories are keyed by digest, so a file Keystone just
+    downloaded is not suspect, and refusing to run would leave face recognition off entirely
+    on a host whose CoreML will not compile a probe.
+
+    A probe that *does* run and disagrees with the declaration by less than the margin is
+    different: it means the file is not what its sha256 says it is, or the export changed.
+    That is the case worth refusing, because guessing has a safety consequence -- feeding a
+    self-normalizing graph a normalized blob double-normalizes it, collapsing every embedding
+    toward 1.0 so an unknown face can match an enrolled one. So a disagreement raises and the
+    recognizer stays unloaded rather than mis-identifying people.
+
+    The answer is cached per session object. The probe drives the CoreML session several
+    times, so repeating it on every call would put model work on a hot path; it is a
+    load-time decision and is made exactly once per session.
     """
     if declared not in ("raw", "normalized"):
         raise ValueError(f"FaceModelSpec.input_scale must be 'raw' or 'normalized', got {declared!r}")
+
+    try:
+        cached = _SCALE_DECISIONS.get(session)
+    except TypeError:  # an unhashable session double: nothing to cache, just probe
+        cached = None
+    if cached is not None:
+        confirmed, scale = cached
+        if confirmed == declared:
+            return scale
+        raise ValueError(
+            f"face input-scale probe confirmed {scale!r} for a session declared {declared!r}"
+        )
 
     try:
         spreads = _probe_spreads(session)
@@ -1050,6 +1076,7 @@ def _confirm_input_scale(session: Any, declared: str) -> str:
     if spreads is None:
         # Nothing safe to run against (a test double, or an unexpected input shape). The
         # declaration is authoritative and correct for every model Keystone ships.
+        _remember_scale(session, declared, declared)
         return declared
 
     normalized_spread, raw_spread = spreads
@@ -1065,6 +1092,7 @@ def _confirm_input_scale(session: Any, declared: str) -> str:
             raw_spread,
             declared,
         )
+        _remember_scale(session, declared, declared)
         return declared
 
     measured = "raw" if raw_spread < normalized_spread else "normalized"
@@ -1079,26 +1107,16 @@ def _confirm_input_scale(session: Any, declared: str) -> str:
             f"{normalized_spread:.4f}, raw spread {raw_spread:.4f}). The file is not what its "
             f"sha256 names, or the export changed. Refusing to load the recognizer."
         )
+    _remember_scale(session, declared, measured)
     return declared
 
 
-def _graph_normalizes_input(session: Any) -> bool:
-    """True when the graph applies its own (x - 127.5) / 127.5 scaling at the input.
-
-    Kept for callers that have no spec at hand. Raises when the probe cannot answer
-    confidently, because the answer decides whether embeddings collapse.
-    """
-    spreads = _probe_spreads(session)
-    if spreads is None:
-        # Nothing safe to run against: the historical normalized scale stands.
-        return False
-    normalized_spread, raw_spread = spreads
-    if abs(raw_spread - normalized_spread) < _PROBE_MIN_MARGIN:
-        raise ValueError(
-            f"face input-scale probe is inconclusive (normalized spread {normalized_spread:.4f}, "
-            f"raw spread {raw_spread:.4f}); refusing to guess the input scale"
-        )
-    return raw_spread < normalized_spread
+def _remember_scale(session: Any, declared: str, scale: str) -> None:
+    """Record the confirmed scale for this session so the probe is not repeated."""
+    try:
+        _SCALE_DECISIONS[session] = (declared, scale)
+    except TypeError:  # unhashable session double: no cache, no harm
+        return
 
 
 class ArcFaceEmbedder:

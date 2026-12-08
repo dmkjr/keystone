@@ -1177,7 +1177,10 @@ async def test_face_enhancer_and_lpr_providers(
 
             def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
                 # A real InferenceSession always has run(); the input-scale probe calls it.
-                # Return a fixed vector so the probe sees a stable, non-degenerate response.
+                # This delegate stands in for a provider whose real response is unavailable
+                # in a unit test, so it reports a fixed vector: the probe then measures no
+                # separation and the DECLARED scale from FaceModelSpec stands, which is the
+                # documented behaviour for a graph that cannot be probed.
                 n = 9 if is_det else 1
                 return [np.full((1, 512), 0.5, dtype=np.float32) for _ in range(n)]
 

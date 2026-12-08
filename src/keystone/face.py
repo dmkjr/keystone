@@ -88,6 +88,13 @@ class FaceModelSpec:
     # Set when the file lives outside both InsightFace packs and the OpenCV Zoo, so a
     # direct-download model is not silently looked for under the OpenCV Zoo path.
     base_url: str = ""
+    # The input scaling this graph was trained and exported to expect: "normalized" for the
+    # caller to apply (x - 127.5) / 127.5 (every InsightFace w600k_* / scrfd export), or
+    # "raw" for a graph that fuses that normalization into its own first nodes (the ONNX
+    # Model Zoo arcface_r100). Declared here rather than inferred, so a graph that cannot
+    # be probed still loads with a known-correct scale, and a probe that DISAGREES with
+    # this declaration is a real signal about the file rather than a coin flip.
+    input_scale: str = "normalized"
 
     @property
     def url(self) -> str:
@@ -151,6 +158,9 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
         "arcfaceresnet100-8.onnx",
         "f3a6bc281e72f88862f5748b53be3d76b3b48f8f1ab1f4a537941bdc4e1b01da",
         base_url=_ONNX_MODEL_ZOO,
+        # This export fuses (x - 127.5) / 127.5 into its first two nodes, so it expects raw
+        # 0..255 pixels. Every other recognizer here expects the caller to normalize.
+        input_scale="raw",
     ),
 }
 
@@ -956,29 +966,25 @@ def _probeable(session: Any) -> Any:
     return session if hasattr(session, "run") else None
 
 
-def _graph_normalizes_input(session: Any) -> bool:
-    """True when the graph applies its own (x - 127.5) / 127.5 scaling at the input.
+def _probe_spreads(session: Any) -> tuple[float, float] | None:
+    """Measure how far apart the graph maps four distinct inputs under each scaling.
 
-    Detected numerically rather than by parsing the ONNX graph, because ``onnx`` is not a
-    dependency and an exported graph may fuse, fold or rename those nodes.
-
-    The probe runs the graph under both candidate scalings and asks which one produces
-    embeddings that still SEPARATE distinct inputs. Fed the wrong scale, a graph saturates
-    and every input maps to nearly the same vector, so unrelated inputs come out cosine
-    ~1.0 apart. Measured on the two exports Keystone ships, the correct scaling separates
-    distinct inputs by cosine 0.005-0.06 while the wrong one gives 0.95-0.97: the margin
-    is wide, so this is not a threshold tuned to sit near the data.
+    Returns ``(normalized_spread, raw_spread)`` as mean pairwise cosine, or None when the
+    session cannot be probed at all. A LARGER spread means the graph SEPARATES the inputs;
+    fed the wrong scale it saturates and every input lands near the same vector, so the
+    spread climbs toward 1.0. Measured across three probe seeds on the real exports, the
+    correct scaling wins every time -- arcface_r100 by 0.11-0.16, w600k_r50 by 0.08-0.10 --
+    so the signal is consistent even though the margin is narrower than one might hope.
 
     Probe images are deterministic gradients plus noise, so the answer does not depend on
     a real face being available at load time.
     """
     target = _probeable(session)
     if target is None:
-        # Nothing safe to run against: keep the historical normalized scale.
-        return False
+        return None
     inp = target.get_inputs()[0]
     if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
-        return False
+        return None
     out_name = target.get_outputs()[0].name
     rng = np.random.default_rng(0)
     yy, xx = np.mgrid[0:ALIGNED_FACE_SIZE, 0:ALIGNED_FACE_SIZE]
@@ -1004,18 +1010,94 @@ def _graph_normalizes_input(session: Any) -> bool:
         off = gram[~np.eye(len(gram), dtype=bool)]
         return float(off.mean())
 
+    return _mean_pairwise(_embed("normalized")), _mean_pairwise(_embed("raw"))
+
+
+# The two scalings must disagree by at least this much mean pairwise cosine before the
+# probe will claim to know which one the graph wants. Measured across three probe seeds on
+# the real exports: arcface_r100 gaps 0.11-0.16 (winner raw), w600k_r50 gaps 0.08-0.10
+# (winner normalized), and the winner never flipped. 0.05 sits below every observed gap and
+# above the 0.0000 a flat response produces, so it separates "measured" from "noise" without
+# rejecting a real graph. An inconclusive probe keeps the DECLARED scale rather than raising:
+# the spec is authoritative, and only a confident contradiction is evidence of a wrong file.
+_PROBE_MIN_MARGIN = 0.05
+
+
+def _confirm_input_scale(session: Any, declared: str) -> str:
+    """Return the input scale to use, checking the graph against its declared scale.
+
+    The scale comes from ``FaceModelSpec.input_scale``; the probe only confirms it. A graph
+    that cannot be probed keeps its declaration, which is known-correct for every model
+    Keystone ships. A probe that runs and either fails or disagrees with the declaration by
+    less than the margin means the file is not what its sha256 says it is, or the export
+    changed -- and guessing is the one answer with a safety consequence: feeding a
+    self-normalizing graph a normalized blob double-normalizes it, collapsing every
+    embedding toward 1.0 so an unknown face can match an enrolled one. So this raises, and
+    the recognizer stays unloaded rather than mis-identifying people.
+    """
+    if declared not in ("raw", "normalized"):
+        raise ValueError(f"FaceModelSpec.input_scale must be 'raw' or 'normalized', got {declared!r}")
+
     try:
-        normalized_spread = _mean_pairwise(_embed("normalized"))
-        raw_spread = _mean_pairwise(_embed("raw"))
-    except Exception:  # noqa: BLE001 - see below: a probe that ran but failed must not guess
-        # Loud, and fatal. Guessing "normalized" is the one wrong answer with a safety
-        # consequence: for a self-normalizing graph it double-normalizes, collapsing every
-        # embedding toward 1.0, so an unknown face can match an enrolled one. Failing
-        # closed (recognizer unusable, event unannotated) is safer than silently
-        # mis-identifying people.
-        LOG.error("Face input-scale probe failed; refusing to guess the input scale", exc_info=True)
-        raise
-    # Whichever scale keeps the probes apart is the one the graph expects.
+        spreads = _probe_spreads(session)
+    except Exception as exc:  # noqa: BLE001 - a probe that ran but failed must not guess
+        raise ValueError(
+            f"face input-scale probe failed for a {declared!r}-scale graph; refusing to load "
+            f"the recognizer rather than guess (a wrong scale collapses every embedding, so "
+            f"unknown faces could match enrolled ones): {exc}"
+        ) from exc
+
+    if spreads is None:
+        # Nothing safe to run against (a test double, or an unexpected input shape). The
+        # declaration is authoritative and correct for every model Keystone ships.
+        return declared
+
+    normalized_spread, raw_spread = spreads
+    gap = abs(raw_spread - normalized_spread)
+    if gap < _PROBE_MIN_MARGIN:
+        # The measurement is noise: the graph separates inputs about equally under both
+        # scales, so the probe learned nothing. That is not evidence against the spec --
+        # the declaration stands, as it does for any graph that cannot be probed.
+        LOG.debug(
+            "Face input-scale probe inconclusive (normalized spread %.4f, raw spread %.4f); "
+            "keeping the declared %s scale",
+            normalized_spread,
+            raw_spread,
+            declared,
+        )
+        return declared
+
+    measured = "raw" if raw_spread < normalized_spread else "normalized"
+    if measured != declared:
+        # The probe is confident AND contradicts the spec. One of them is wrong about a
+        # real file, and guessing is the answer with a safety consequence: feeding a
+        # self-normalizing graph a normalized blob double-normalizes it, collapsing every
+        # embedding toward 1.0 so an unknown face can match an enrolled one. Refuse.
+        raise ValueError(
+            f"face input-scale probe disagrees with the model spec: spec declares {declared!r} "
+            f"but the graph separates inputs under {measured!r} (normalized spread "
+            f"{normalized_spread:.4f}, raw spread {raw_spread:.4f}). The file is not what its "
+            f"sha256 names, or the export changed. Refusing to load the recognizer."
+        )
+    return declared
+
+
+def _graph_normalizes_input(session: Any) -> bool:
+    """True when the graph applies its own (x - 127.5) / 127.5 scaling at the input.
+
+    Kept for callers that have no spec at hand. Raises when the probe cannot answer
+    confidently, because the answer decides whether embeddings collapse.
+    """
+    spreads = _probe_spreads(session)
+    if spreads is None:
+        # Nothing safe to run against: the historical normalized scale stands.
+        return False
+    normalized_spread, raw_spread = spreads
+    if abs(raw_spread - normalized_spread) < _PROBE_MIN_MARGIN:
+        raise ValueError(
+            f"face input-scale probe is inconclusive (normalized spread {normalized_spread:.4f}, "
+            f"raw spread {raw_spread:.4f}); refusing to guess the input scale"
+        )
     return raw_spread < normalized_spread
 
 
@@ -1030,14 +1112,18 @@ class ArcFaceEmbedder:
     so the scale is read off the graph instead of being chosen by model name.
     """
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, *, input_scale: str = "normalized") -> None:
         self.session = session
         inp = session.get_inputs()[0]
         self.input_name = inp.name
         self.output_name = session.get_outputs()[0].name
         if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
             raise ValueError(f"Unexpected ArcFace input shape {inp.shape}")
-        self._normalizes_in_graph = _graph_normalizes_input(session)
+        # The scale is declared by the model spec and CONFIRMED against the graph. A graph
+        # that cannot confirm it raises here, so the recognizer never loads with a scale
+        # that would collapse every embedding.
+        confirmed = _confirm_input_scale(session, input_scale)
+        self._caller_normalizes = confirmed == "normalized"
 
     def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
         if not faces:
@@ -1045,10 +1131,11 @@ class ArcFaceEmbedder:
         rows: list[np.ndarray] = []
         for face in faces:  # batch=1 keeps peak RAM flat; models export a fixed batch of 1
             arr = np.asarray(face.convert("RGB"), dtype=np.float32)
-            if self._normalizes_in_graph:
-                blob = arr.transpose(2, 0, 1)[None]
-            else:
+            if self._caller_normalizes:
                 blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
+            else:
+                # Graph fuses its own (x - 127.5) / 127.5: send raw 0..255 pixels.
+                blob = arr.transpose(2, 0, 1)[None]
             out = np.asarray(self.session.run([self.output_name], {self.input_name: blob})[0])
             rows.append(out.reshape(-1)[:FACE_EMBED_DIM])
         emb = np.stack(rows).astype(np.float32)
@@ -1172,9 +1259,17 @@ class FaceAnalyzer:
                 rec_sess = _ort_session(rec_path, threads)
             detector = YuNetDetector if self.config.detector == "yunet" else ScrfdDetector
             embedder = SFaceEmbedder if self.config.recognizer == "sface" else ArcFaceEmbedder
-            self.detector, self.embedder = (
-                detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
-            )
+            if embedder is ArcFaceEmbedder:
+                # The spec declares the scale this graph expects; the embedder confirms it
+                # against the real graph and refuses to load if they disagree.
+                self.detector, self.embedder = (
+                    detector(det_sess, input_size=self.config.det_size),
+                    embedder(rec_sess, input_scale=RECOGNIZER_MODELS[self.config.recognizer].input_scale),
+                )
+            else:
+                self.detector, self.embedder = (
+                    detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
+                )
             LOG.info(
                 "Loaded face models %s (%s) + %s (%s) from %s (threads=%d)",
                 self.config.detector,

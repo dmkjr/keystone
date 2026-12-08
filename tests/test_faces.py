@@ -1077,3 +1077,123 @@ def test_analyzer_accepts_arcface_r100_by_name(tmp_path: Path):
     face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="arcface_r100"))
     with pytest.raises(ValueError, match="Unsupported faces.recognizer"):
         face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="nope"))
+
+
+# ------------------------------------------------- input-scale detection (the double-normalize trap)
+
+
+class _FakeTensorInfo:
+    def __init__(self, name: str, shape: list[int]):
+        self.name = name
+        self.shape = shape
+
+
+class _FakeSession:
+    """An onnxruntime stand-in whose response depends on the input scale it receives.
+
+    ``self_normalizes=True`` models the ONNX Model Zoo export: it applies its own
+    (x - 127.5) / 127.5, so a pre-normalized blob arrives double-scaled and the graph
+    saturates. ``self_normalizes=False`` models the InsightFace w600k_* exports, which
+    expect the normalized blob and saturate on raw 0..255 pixels. Either way, feeding the
+    wrong scale collapses every embedding toward the same vector -- the exact failure the
+    probe exists to catch.
+    """
+
+    def __init__(self, self_normalizes: bool, *, shape: list[int] | None = None):
+        self._self = self_normalizes
+        self._shape = shape or [1, 3, face_mod.ALIGNED_FACE_SIZE, face_mod.ALIGNED_FACE_SIZE]
+        self.calls: list[np.ndarray] = []
+
+    def get_inputs(self):
+        return [_FakeTensorInfo("data", self._shape)]
+
+    def get_outputs(self):
+        return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    def run(self, names, feed):
+        sent = np.asarray(feed["data"])
+        self.calls.append(sent.copy())  # dtype as sent, before any coercion below
+        blob = sent.astype(np.float64)
+        # A blob is "in range" when its values look like normalized pixels (roughly [-1,1]).
+        in_range = bool(np.abs(blob).max() <= 1.5)
+        wants_normalized = not self._self
+        if in_range == wants_normalized:
+            # Correct scale: a varied, input-dependent response.
+            vec = blob.reshape(-1)[: face_mod.FACE_EMBED_DIM]
+            vec = vec + np.linspace(0.0, 1.0, vec.size) * 0.01
+        else:
+            # Wrong scale: saturation collapses the response to a near-constant vector.
+            vec = np.full(face_mod.FACE_EMBED_DIM, 1.0)
+        return [vec.reshape(1, -1)]
+
+
+def test_probe_detects_a_self_normalizing_graph():
+    assert face_mod._graph_normalizes_input(_FakeSession(self_normalizes=True)) is True
+
+
+def test_probe_detects_a_graph_that_expects_normalized_input():
+    assert face_mod._graph_normalizes_input(_FakeSession(self_normalizes=False)) is False
+
+
+def test_probe_feeds_float32_not_float64():
+    """onnxruntime rejects a float64 tensor; the probe must not send one."""
+    session = _FakeSession(self_normalizes=False)
+    face_mod._graph_normalizes_input(session)
+    assert session.calls, "probe never ran the graph"
+    for blob in session.calls:
+        assert blob.dtype == np.float32
+
+
+def test_probe_falls_back_to_normalized_when_the_graph_cannot_run():
+    class _Broken:
+        def get_inputs(self):
+            raise RuntimeError("session gone")
+
+    # A failed probe must not raise at startup; it keeps the historical scale.
+    assert face_mod._graph_normalizes_input(_Broken()) is False
+
+
+def test_probe_rejects_an_unexpected_input_shape():
+    session = _FakeSession(self_normalizes=True, shape=[1, 3, 96, 96])
+    assert face_mod._graph_normalizes_input(session) is False
+    assert not session.calls
+
+
+def test_embedder_scales_raw_for_a_self_normalizing_graph():
+    """The embedder must not double-normalize: that collapses every embedding to ~1.0."""
+    session = _FakeSession(self_normalizes=True)
+    embedder = face_mod.ArcFaceEmbedder(session)
+    assert embedder._normalizes_in_graph is True
+    session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    embedder.embed([face])
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    # The graph got the RAW blob, not the normalized one.
+    assert np.allclose(session.calls[0], raw)
+    assert not np.allclose(session.calls[0], normalized)
+
+
+def test_embedder_still_normalizes_for_an_insightface_graph():
+    session = _FakeSession(self_normalizes=False)
+    embedder = face_mod.ArcFaceEmbedder(session)
+    assert embedder._normalizes_in_graph is False
+    session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    embedder.embed([face])
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    # InsightFace w600k_* expects (x-127.5)/127.5, exactly as before this change.
+    assert np.allclose(session.calls[0], normalized)
+    assert not np.allclose(session.calls[0], raw)
+
+
+def test_the_two_scales_are_distinguishable_on_a_real_image():
+    """Guards the guard: raw and normalized blobs must not accidentally look identical."""
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    assert not np.allclose(raw, normalized)

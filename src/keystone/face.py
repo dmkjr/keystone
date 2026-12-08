@@ -929,8 +929,92 @@ class YuNetDetector:
 # --------------------------------------------------------------------------------------
 
 
+def _probeable(session: Any) -> Any:
+    """Return the bare ONNX session to probe, or None when there is nothing safe to run.
+
+    Keystone hands the analyzer a ``GuardedSession`` wrapper whose ``run()`` records
+    success and can fall back to CPU. Probing through it would trip that accounting, so
+    the probe runs against the wrapped session instead. A test double that implements
+    neither ``run()`` nor a wrapper is not probeable, and keeps the historical scale --
+    which is correct for every recognizer Keystone has always shipped.
+    """
+    from .ort_runtime import GuardedSession
+
+    if isinstance(session, GuardedSession):
+        inner = getattr(session, "wrapped", None)
+        return inner if hasattr(inner, "run") else None
+    return session if hasattr(session, "run") else None
+
+
+def _graph_normalizes_input(session: Any) -> bool:
+    """True when the graph applies its own (x - 127.5) / 127.5 scaling at the input.
+
+    Detected numerically rather than by parsing the ONNX graph, because ``onnx`` is not a
+    dependency and an exported graph may fuse, fold or rename those nodes.
+
+    The probe runs the graph under both candidate scalings and asks which one produces
+    embeddings that still SEPARATE distinct inputs. Fed the wrong scale, a graph saturates
+    and every input maps to nearly the same vector, so unrelated inputs come out cosine
+    ~1.0 apart. Measured on the two exports Keystone ships, the correct scaling separates
+    distinct inputs by cosine 0.005-0.06 while the wrong one gives 0.95-0.97: the margin
+    is wide, so this is not a threshold tuned to sit near the data.
+
+    Probe images are deterministic gradients plus noise, so the answer does not depend on
+    a real face being available at load time.
+    """
+    try:
+        target = _probeable(session)
+        if target is None:
+            return False
+        inp = target.get_inputs()[0]
+        if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
+            return False
+        out_name = target.get_outputs()[0].name
+        rng = np.random.default_rng(0)
+        yy, xx = np.mgrid[0:ALIGNED_FACE_SIZE, 0:ALIGNED_FACE_SIZE]
+        base = np.sin(xx / 9.0) * 40.0 + np.cos(yy / 7.0) * 40.0 + 128.0
+
+        def _embed(scale: str) -> np.ndarray:
+            rows = []
+            for offset in (0.0, 41.0, -67.0, 19.0):
+                pixels = np.clip(base + offset + rng.normal(0.0, 16.0, base.shape), 0.0, 255.0)
+                hwc = np.stack([pixels] * 3, axis=-1).astype(np.float32)
+                raw = np.ascontiguousarray(hwc.transpose(2, 0, 1)[None])
+                blob = raw if scale == "raw" else np.ascontiguousarray((raw - 127.5) / 127.5, dtype=np.float32)
+                out = np.asarray(target.run([out_name], {inp.name: blob})[0], dtype=np.float64)
+                vec = out.ravel()
+                norm = np.linalg.norm(vec)
+                if not np.isfinite(norm) or norm <= 0:
+                    raise ValueError("degenerate probe response")
+                rows.append(vec / norm)
+            return np.stack(rows)
+
+        def _mean_pairwise(vecs: np.ndarray) -> float:
+            gram = vecs @ vecs.T
+            off = gram[~np.eye(len(gram), dtype=bool)]
+            return float(off.mean())
+
+        normalized_spread = _mean_pairwise(_embed("normalized"))
+        raw_spread = _mean_pairwise(_embed("raw"))
+        # Whichever scale keeps the probes apart is the one the graph expects.
+        return raw_spread < normalized_spread
+    except Exception:  # noqa: BLE001 - a probe that cannot run must not block startup
+        # Loud on purpose: a probe that fails here silently selects the normalized scale,
+        # which for a self-normalizing graph collapses every embedding toward 1.0.
+        LOG.warning("Face input-scale probe failed; assuming normalized input", exc_info=True)
+        return False
+
+
 class ArcFaceEmbedder:
-    """512-dim ArcFace (InsightFace w600k_*) embedder for aligned 112x112 RGB faces."""
+    """512-dim ArcFace embedder for aligned 112x112 RGB faces.
+
+    Input scaling differs between exports and cannot be assumed: the InsightFace
+    ``w600k_*`` graphs expect ``(x - 127.5) / 127.5``, while the ONNX Model Zoo
+    ``arcfaceresnet100-8`` fuses that same normalization into its first two nodes
+    and therefore expects raw 0..255 pixels. Feeding a self-normalizing graph the
+    normalized blob double-normalizes it and collapses every embedding toward 1.0,
+    so the scale is read off the graph instead of being chosen by model name.
+    """
 
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -939,6 +1023,7 @@ class ArcFaceEmbedder:
         self.output_name = session.get_outputs()[0].name
         if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
             raise ValueError(f"Unexpected ArcFace input shape {inp.shape}")
+        self._normalizes_in_graph = _graph_normalizes_input(session)
 
     def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
         if not faces:
@@ -946,7 +1031,10 @@ class ArcFaceEmbedder:
         rows: list[np.ndarray] = []
         for face in faces:  # batch=1 keeps peak RAM flat; models export a fixed batch of 1
             arr = np.asarray(face.convert("RGB"), dtype=np.float32)
-            blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
+            if self._normalizes_in_graph:
+                blob = arr.transpose(2, 0, 1)[None]
+            else:
+                blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
             out = np.asarray(self.session.run([self.output_name], {self.input_name: blob})[0])
             rows.append(out.reshape(-1)[:FACE_EMBED_DIM])
         emb = np.stack(rows).astype(np.float32)

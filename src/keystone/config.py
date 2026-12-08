@@ -338,7 +338,7 @@ class FacesConfig:
     model_dir: str = ""  # Defaults to <state_dir>/models/face
     auto_download: bool = True
     detector: str = "scrfd_2.5g"  # scrfd_2.5g | scrfd_500m | yunet
-    recognizer: str = "w600k_r50"  # w600k_r50 | w600k_mbf | sface
+    recognizer: str = "w600k_r50"  # w600k_r50 | w600k_mbf | sface | arcface_r100
     threads: int = 2
     det_size: int = 640
     min_det_score: float = 0.6

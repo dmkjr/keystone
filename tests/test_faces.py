@@ -1007,3 +1007,73 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     embedder.current = "kitchen"
     await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
     assert vision.calls[-1]["people"] == []
+
+
+# ---------------------------------------------------------------- arcface_r100 (ResNet100)
+
+
+def test_arcface_r100_is_registered_and_points_at_the_model_zoo():
+    """The ResNet100 recognizer must resolve to the ONNX Model Zoo, not the OpenCV Zoo."""
+    spec = face_mod.RECOGNIZER_MODELS["arcface_r100"]
+    assert spec.pack is None
+    assert spec.base_url == face_mod._ONNX_MODEL_ZOO
+    assert spec.url == f"{face_mod._ONNX_MODEL_ZOO}/arcface_r100/arcfaceresnet100-8.onnx"
+    assert spec.filename == "arcfaceresnet100-8.onnx"
+    assert len(spec.sha256) == 64
+
+
+def test_base_url_does_not_disturb_the_existing_model_urls():
+    """Adding base_url must not repoint the InsightFace packs or the OpenCV Zoo models."""
+    insight = face_mod.RECOGNIZER_MODELS["w600k_r50"]
+    assert insight.url == f"{face_mod._INSIGHTFACE_RELEASE}/buffalo_m.zip"
+    opencv = face_mod.RECOGNIZER_MODELS["sface"]
+    assert opencv.base_url == ""
+    assert opencv.url.startswith(face_mod._OPENCV_ZOO_MODELS)
+
+
+def test_direct_download_uses_base_url(tmp_path: Path, monkeypatch):
+    """A pack-less model with base_url downloads straight from that host (no zip unpack)."""
+    payload = b"r100-onnx-bytes"
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen: list[str] = []
+
+    def _fake_download(url, dest, *, expected_sha256):
+        seen.append(url)
+        Path(dest).write_bytes(payload)
+
+    from keystone import embedder as embedder_mod
+
+    monkeypatch.setattr(embedder_mod, "_download_file", _fake_download)
+    spec = FaceModelSpec(
+        None, "arcface_r100/arcfaceresnet100-8.onnx",
+        hashlib.sha256(payload).hexdigest(), base_url="https://example.invalid/zoo",
+    )
+    path = ensure_face_model(spec, tmp_path, auto_download=True)
+    assert path.read_bytes() == payload
+    assert seen == ["https://example.invalid/zoo/arcface_r100/arcfaceresnet100-8.onnx"]
+
+
+def test_analyzer_rejects_an_unregistered_recognizer(tmp_path: Path):
+    """The recognizer name check runs before any download, so it is safe to assert here."""
+    from keystone.config import FacesConfig
+
+    cfg = FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="nope")
+    with pytest.raises(ValueError, match="Unsupported faces.recognizer"):
+        face_mod.FaceAnalyzer(cfg)
+
+
+def test_analyzer_accepts_arcface_r100_by_name(tmp_path: Path):
+    """Model loading is lazy, so construction exercises the name gate with no network."""
+    from keystone.config import FacesConfig
+
+    # No download happens in __init__; an unregistered name is the only failure mode here.
+    face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="arcface_r100"))
+    with pytest.raises(ValueError, match="Unsupported faces.recognizer"):
+        face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="nope"))

@@ -262,7 +262,11 @@ faces:
   # model_dir: /state/models/face   # Defaults to <state_dir>/models/face
   auto_download: true
   detector: scrfd_2.5g              # scrfd_2.5g | scrfd_500m | yunet (640 px)
-  recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
+  recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface | arcface_r100
+                                    # arcface_r100 is the ResNet100 ArcFace from the ONNX Model Zoo
+                                    # (Apache-2.0 weights, ~249MB). Same 512-d output, but its
+                                    # vectors are NOT comparable with the other recognizers:
+                                    # switching invalidates stored gallery templates.
   threads: 2
   min_det_score: 0.6
   min_face_px: 40                   # Faces smaller than this (short side, px) are never matched

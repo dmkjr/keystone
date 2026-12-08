@@ -64,6 +64,8 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 _INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
+# ONNX Model Zoo ArcFace (Apache-2.0 weights), a separate host from the InsightFace packs.
+_ONNX_MODEL_ZOO = "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model"
 _OPENCV_ZOO_MODELS = (
     "https://media.githubusercontent.com/media/opencv/opencv_zoo/"
     "48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
@@ -72,17 +74,22 @@ _OPENCV_ZOO_MODELS = (
 
 @dataclass(frozen=True)
 class FaceModelSpec:
-    """An ONNX file from an InsightFace pack or directly from the pinned OpenCV Zoo."""
+    """An ONNX file from an InsightFace pack, the pinned OpenCV Zoo, or the ONNX Model Zoo."""
 
     pack: str | None
     member: str
     sha256: str
+    # Set when the file lives outside both InsightFace packs and the OpenCV Zoo, so a
+    # direct-download model is not silently looked for under the OpenCV Zoo path.
+    base_url: str = ""
 
     @property
     def url(self) -> str:
-        if self.pack is None:
-            return f"{_OPENCV_ZOO_MODELS}/{self.member}"
-        return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
+        if self.pack is not None:
+            return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
+        if self.base_url:
+            return f"{self.base_url}/{self.member}"
+        return f"{_OPENCV_ZOO_MODELS}/{self.member}"
 
     @property
     def filename(self) -> str:
@@ -122,6 +129,19 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
         None,
         "face_recognition_sface/face_recognition_sface_2021dec.onnx",
         "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+    ),
+    # ResNet100 ArcFace (LResNet100E-IR) from the ONNX Model Zoo: the deepest recognizer
+    # here, and the only one published Apache-2.0 rather than under InsightFace's
+    # non-commercial research terms. Same 112x112 input and 512-d output as w600k_r50, so
+    # the gallery format is unchanged -- but the vectors are NOT compatible with each other,
+    # so switching recognizers invalidates every stored template and the gallery must be
+    # rebuilt. Measured on InsightFace's own protocol R100@Glint360K leads R50@WebFace600K
+    # by ~0.3 points at FMR 1e-4: a real gain, not a step change.
+    "arcface_r100": FaceModelSpec(
+        None,
+        "arcface_r100/arcfaceresnet100-8.onnx",
+        "f3a6bc281e72f88862f5748b53be3d76b3b48f8f1ab1f4a537941bdc4e1b01da",
+        base_url=_ONNX_MODEL_ZOO,
     ),
 }
 
@@ -1040,7 +1060,9 @@ class FaceAnalyzer:
                     allow_cuda=True,
                     allow_migraphx=True,
                     allow_openvino=True,
-                    allow_coreml=self.config.recognizer == "w600k_r50",
+                    # Both ArcFace recognizers partition cleanly onto CoreML; w600k_mbf and
+                    # sface are tiny graphs where the EP hand-off costs more than it saves.
+                    allow_coreml=self.config.recognizer in {"w600k_r50", "arcface_r100"},
                     label=f"face:{self.config.recognizer}",
                 )
             else:

@@ -45,6 +45,8 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 
 Except with `openvino`, run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or turn on the **AI Summary** icon under **Selected Only**). Open an event and click the **NeXT AI Summary** icon in the player toolbar to view saved descriptions. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
+Protect gives an on-demand AI Summary 15 seconds, while automatic event descriptions get 120 seconds. If AI Summary times out but descriptions work, use a faster vision model; see the on-demand AI Summary time limit under [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
+
 Settings not shown on the **Configuration** tab — such as `vision.caption_object_types` (limit automatic descriptions by detected object type) or `vision.allowed_cameras` (limit which cameras generate descriptions and on-demand AI Summaries) — can be set in `/data/config.yaml`. See [Advanced settings](#advanced-settings) and [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
 
 ### Feature switches
@@ -152,9 +154,13 @@ If you prefer a config setting over `keystone announce`, add `discovery_controll
 
 > **When Protect also routes Home Assistant's VLAN (UDM / UCG):** A gateway running Protect may connect to Home Assistant from its gateway IP on Home Assistant's VLAN rather than from `controller_ip`. If Keystone logs `Rejected /api/adopt from unauthorized peer <IP>` (or Find Anything returns no results), keep `controller_ip` set to Protect's address, add that gateway IP to **Trusted peer IPs** (`trusted_peers`) on Keystone's **Configuration** tab, and restart Keystone. Both adoption and the bundled PostgreSQL search database allow the configured trusted peers.
 
+UniFi intrusion prevention (IPS) can drop Protect's connections to Keystone on TCP 5432 even with an allow rule. If the **Find Anything** card reports a database connection problem and UniFi shows signature 2010939 (“ET SCAN Suspicious inbound to PostgreSQL port 5432”), suppress it for Keystone's IP or exclude Keystone's network from IPS, then restart the app so Protect reconnects.
+
 ## Update, back up and verify persistence
 
 Use Home Assistant's app update controls for Keystone. Each app version runs the Keystone release with the same number, so Home Assistant offers an update for every Keystone release. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.
+
+To uninstall, remove the **AI Key** and the virtual **AI Port** (if used) in **UniFi Protect → UniFi Devices** while Keystone is running. Then stop and uninstall the app in Home Assistant.
 
 To check persistence, record an event found by a known query. Restart the app, then repeat the query and confirm the same AI Key is still adopted and the event still appears. Repeat after a Home Assistant app update when a newer version is available.
 

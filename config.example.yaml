@@ -346,9 +346,12 @@ notifier:
 
 web:
   enabled: true
-  bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
+  bind_host: 127.0.0.1              # Localhost by default. For LAN access (tablet/phone) set 0.0.0.0 or the LAN IP and reach the
+                                    # dashboard by hostname; see the admin_token note below before doing so.
   port: 8088
   allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client (site join topology visible to LAN)
   admin_token: ""                   # Token for dashboard site edits (GET-full/PUT /api/sites). NOT controller.api_key:
                                     # the browser sends this over plain HTTP and joined sites receive their own keys.
+                                    # Requires a loopback bind_host (127.0.0.1/::1/localhost): binding to the LAN over plain
+                                    # HTTP would put the token on the network, so startup refuses that combination.
                                     # PUT additionally requires a loopback connection or TLS. Empty disables site editing.

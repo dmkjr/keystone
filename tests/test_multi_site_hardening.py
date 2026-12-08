@@ -1640,3 +1640,45 @@ async def test_worker_session_cache_keyed_by_host_and_fingerprint(tmp_path, monk
     assert s3 is s2, "same (host, fingerprint) must reuse the cached session"
     for s in (s1, s2):
         await s.close()
+
+
+# --------------------------------------------- LAN bind vs the plain-HTTP token
+
+
+def test_admin_token_requires_a_loopback_bind():
+    """web.admin_token crosses the wire over plain HTTP, so it must not bind to the LAN."""
+    for bind in ("0.0.0.0", "", "192.0.2.10", "::"):
+        cfg = Config()
+        cfg.web.admin_token = "secret-token"
+        cfg.web.bind_host = bind
+        with pytest.raises(ValueError, match="loopback web.bind_host"):
+            cfg.validate_web()
+
+
+def test_admin_token_is_allowed_on_loopback_binds():
+    for bind in ("127.0.0.1", "::1", "localhost"):
+        cfg = Config()
+        cfg.web.admin_token = "secret-token"
+        cfg.web.bind_host = bind
+        cfg.validate_web()  # must not raise
+
+
+def test_lan_bind_without_a_token_still_loads():
+    """Binding to the LAN is fine; it is only the plain-HTTP token that is not."""
+    cfg = Config()
+    cfg.web.bind_host = "0.0.0.0"
+    cfg.validate_web()
+    assert cfg.web.admin_token == ""
+
+
+def test_load_config_rejects_token_with_lan_bind(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("web:\n  bind_host: 0.0.0.0\n  admin_token: secret-token\n")
+    with pytest.raises(ValueError, match="loopback web.bind_host"):
+        load_config(path)
+
+
+def test_load_config_accepts_lan_bind_without_token(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("web:\n  bind_host: 0.0.0.0\n")
+    assert load_config(path).web.bind_host == "0.0.0.0"

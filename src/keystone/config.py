@@ -87,10 +87,14 @@ class SiteConfig:
     id: str = ""
     controller_host: str = ""  # console alias (hostname, IP, or [ip]:port) resolvable from Keystone
     controller_ips: list[str] = field(default_factory=list)  # pre-known console IPs (skips DNS)
-    trusted_peers: list[str] = field(default_factory=list)  # adoption-source CIDRs (e.g. VPN egress)
+    trusted_peers: list[str] = field(
+        default_factory=list
+    )  # adoption-source CIDRs (e.g. VPN egress)
     enabled: bool = True
     mask_prefix: str = ""  # label namespace applied to this site's camera names (e.g. "Acme")
-    aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[] (tunnel DNS names)
+    aliases: list[str] = field(
+        default_factory=list
+    )  # extra wss hostnames accepted in hosts[] (tunnel DNS names)
     attach_mac: str = ""  # AI Key MAC to announce site-side (keystone announce --site)
     attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
     api_key: str = field(default="", repr=False)  # this console's own integration API key
@@ -116,13 +120,17 @@ class ControllerConfig:
     search_fingerprint: str = ""
     auto_pin_tls: bool = True  # Trust-on-first-use if fingerprint not pinned yet
     trusted_peers: list[str] = field(default_factory=list)
-    api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
+    api_key: str = field(
+        default="", repr=False
+    )  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
 
 
 @dataclass
 class DeviceConfig:
-    enabled: bool = True  # Set false for standalone AI-Port-only instances (no AI Key or PostgreSQL)
+    enabled: bool = (
+        True  # Set false for standalone AI-Port-only instances (no AI Key or PostgreSQL)
+    )
     hostname: str = DEFAULT_HOSTNAME
     model: str = "UP-AI-KEY"
     sysid: str = "0xa5f0"
@@ -134,7 +142,9 @@ class DeviceConfig:
     mgmt_use_tls: bool = True
     discovery_enabled: bool = True
     discovery_port: int = 10001
-    discovery_controller_port: int = 0  # Optional cross-VLAN Protect UDP discovery port (from ss -ulpn)
+    discovery_controller_port: int = (
+        0  # Optional cross-VLAN Protect UDP discovery port (from ss -ulpn)
+    )
     username: str = "ubnt"
     password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
     sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
@@ -147,7 +157,9 @@ class VisionConfig:
     # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
     provider: str = "ollama"
     base_url: str = "http://127.0.0.1:11434"
-    model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
+    model: str = (
+        DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
+    )
     api_key: str = ""
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
@@ -162,8 +174,12 @@ class VisionConfig:
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
-    cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
-    cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
+    cross_camera_relaxed_similarity: float = (
+        0.35  # Cross-view / lighting-shift floor for VLM-verified context
+    )
+    cross_camera_max_sightings: int = (
+        3  # Max chronological cross-camera sightings injected into the prompt
+    )
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
     language: str = ""
@@ -205,7 +221,9 @@ class VisionConfig:
         name = ref.group(1)
         value = os.environ.get(name, "")
         if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
+            raise ValueError(
+                f"vision.api_key references unset or empty environment variable {name}"
+            )
         return value
 
 
@@ -215,7 +233,9 @@ class AccelerationConfig:
 
     provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
-    openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
+    openvino_device: str = (
+        "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
+    )
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
     # Pass OpenVINO's GPU_ENABLE_LARGE_ALLOCATIONS=YES on GPU sessions so OpenCL USM
@@ -259,8 +279,12 @@ class EmbeddingsConfig:
     quantization: str = "fp32"
     coreai_vision_model: str = ""  # Optional ViT-L/14 .aimodel package on Apple Silicon
     coreai_python: str = ""  # Optional separate Python environment with coreai-core
-    lazy_text_model: bool = True  # Load the CLIP text encoder on the first text query, not at startup
-    text_model_idle_unload_seconds: int = 0  # >0 unloads the idle text encoder again (lazy mode only)
+    lazy_text_model: bool = (
+        True  # Load the CLIP text encoder on the first text query, not at startup
+    )
+    text_model_idle_unload_seconds: int = (
+        0  # >0 unloads the idle text encoder again (lazy mode only)
+    )
     threads: int = 4
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "nomic-embed-text"
@@ -298,7 +322,11 @@ class SearchConfig:
 
     @property
     def uses_ollama(self) -> bool:
-        return self.language != "en" and self.translation.enabled and self.translation.backend == "ollama"
+        return (
+            self.language != "en"
+            and self.translation.enabled
+            and self.translation.backend == "ollama"
+        )
 
 
 @dataclass
@@ -327,9 +355,13 @@ class FacesConfig:
     refresh_interval_seconds: float = 60.0
     propagate: bool = True
     propagation_seconds: int = 90
-    propagation_min_similarity: float = 0.85  # CLIP person-crop similarity to inherit a name (fail-safe)
+    propagation_min_similarity: float = (
+        0.85  # CLIP person-crop similarity to inherit a name (fail-safe)
+    )
     propagation_min_margin: float = 0.05
-    propagation_companion_min_similarity: float = 0.40  # Companion-object CLIP floor when unambiguous
+    propagation_companion_min_similarity: float = (
+        0.40  # Companion-object CLIP floor when unambiguous
+    )
     # Native UniFi Protect Face Recognition: AI Key supportFaceRecognition (legacy G4/G5 cameras)
     # and AI Port "face" smart detections (paired ONVIF cameras), sharing the same SCRFD + ArcFace
     # models. Works with an empty gallery: Protect's own Known Faces UI manages the names.
@@ -356,8 +388,12 @@ class SttConfig:
     """Native Protect Speech-to-Text (featureFlag supportTts / speechToText command)."""
 
     enabled: bool = False  # Off by default: avoids surprise model downloads and RAM use
-    backend: str = "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
-    model: str = "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
+    backend: str = (
+        "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
+    )
+    model: str = (
+        "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
+    )
     quantization: str = "int8"  # onnx only: int8 (default, ~77 MB for base) | fp32
     model_dir: str = ""  # Defaults to <state_dir>/models/<model>
     auto_download: bool = True
@@ -376,7 +412,9 @@ class LprConfig:
 
     enabled: bool = False  # Off by default: avoids surprise model downloads (~25 MB) and CPU use
     native_protect: bool = True  # Advertise supportLicensePlateRecognition / AI Port "licensePlate"
-    detector: str = "yolox_tiny"  # yolox_tiny (open-lpr, 20 MB) | yolox_s (Autolane US plates, 36 MB)
+    detector: str = (
+        "yolox_tiny"  # yolox_tiny (open-lpr, 20 MB) | yolox_s (Autolane US plates, 36 MB)
+    )
     ocr_model: str = "cct_s_v2"  # cct_s_v2 (5 MB) | cct_xs_v2 (3 MB) fast-plate-ocr global models
     model_dir: str = ""  # Defaults to <state_dir>/models/lpr
     auto_download: bool = True
@@ -432,7 +470,9 @@ class AiPortConfig:
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
     bind_host: str = ""  # Optional dedicated bind IP for :443 (defaults to device.bind_host)
-    advertise_ip: str = ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
+    advertise_ip: str = (
+        ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
+    )
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
     # Pull paired UniFi cameras (UiStreamControl) from Protect's RTSPS restream on TCP 7441
@@ -440,7 +480,9 @@ class AiPortConfig:
     restream_tls: bool = False
     username: str = "ubnt"
     password: str = "ubnt"
-    detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
+    detector_variant: str = (
+        "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
+    )
     detector_model_dir: str = ""  # Defaults to <state_dir>/models/yolox
     detector_auto_download: bool = True
     detector_threads: int = 2
@@ -467,7 +509,9 @@ class AiPortConfig:
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
     audio_vad_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS
-    audio_vad_yamnet_verify: bool = True  # Confirm Silero VAD candidates with YAMNet (rejects birds/animals)
+    audio_vad_yamnet_verify: bool = (
+        True  # Confirm Silero VAD candidates with YAMNet (rejects birds/animals)
+    )
     audio_vad_yamnet_threshold: float = DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD
     # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
     # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
@@ -490,15 +534,30 @@ class AiPortConfig:
     animal_clip_min_margin: float = -0.02
     animal_clip_timeout_seconds: float = 2.0
     animal_clip_cache_seconds: float = 8.0
-    animal_clip_positive_prompts: list[str] = field(default_factory=lambda: [
-        "a photo of a dog", "a photo of a domestic cat", "a photo of a bird", "a photo of a horse",
-        "a photo of a sheep", "a photo of a cow", "a photo of a bear",
-    ])
-    animal_clip_negative_prompts: list[str] = field(default_factory=lambda: [
-        "a photo of a person wearing a coat", "a photo of a person walking", "a photo of a person's legs and shoes",
-        "a photo of a bag or a suitcase", "a photo of a piece of clothing", "a photo of furniture",
-        "a photo of an empty hallway", "a photo of an empty floor", "a photo of a vehicle",
-    ])
+    animal_clip_positive_prompts: list[str] = field(
+        default_factory=lambda: [
+            "a photo of a dog",
+            "a photo of a domestic cat",
+            "a photo of a bird",
+            "a photo of a horse",
+            "a photo of a sheep",
+            "a photo of a cow",
+            "a photo of a bear",
+        ]
+    )
+    animal_clip_negative_prompts: list[str] = field(
+        default_factory=lambda: [
+            "a photo of a person wearing a coat",
+            "a photo of a person walking",
+            "a photo of a person's legs and shoes",
+            "a photo of a bag or a suitcase",
+            "a photo of a piece of clothing",
+            "a photo of furniture",
+            "a photo of an empty hallway",
+            "a photo of an empty floor",
+            "a photo of a vehicle",
+        ]
+    )
     # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small
     # Objects365 ONNX + optional CLIP zero-shot verification. Lazy: nothing downloads or loads
     # until Protect enables "package" on at least one paired camera.
@@ -628,7 +687,9 @@ class Config:
         for site in self.sites.values():
             if not site.id:
                 raise ValueError("sites: each entry needs a non-empty site id")
-            if site.id != site.id.strip().lower() or not re.fullmatch(r"[a-z0-9._-]{1,64}", site.id):
+            if site.id != site.id.strip().lower() or not re.fullmatch(
+                r"[a-z0-9._-]{1,64}", site.id
+            ):
                 raise ValueError(
                     f"sites: site id {site.id!r} must be 1-64 chars of lowercase letters, digits, '.', '_', '-'"
                 )
@@ -663,9 +724,11 @@ class Config:
                     canonical = ip_address(ip)
                 except ValueError:
                     raise ValueError(f"sites.{site.id}.controller_ips: invalid IP {ip!r}") from None
-                if canonical in ip_network("192.0.2.0/24") or canonical in ip_network(
-                    "198.51.100.0/24"
-                ) or canonical in ip_network("203.0.113.0/24"):
+                if (
+                    canonical in ip_network("192.0.2.0/24")
+                    or canonical in ip_network("198.51.100.0/24")
+                    or canonical in ip_network("203.0.113.0/24")
+                ):
                     raise ValueError(
                         f"sites.{site.id}.controller_ips: {ip!r} is an RFC 5737 documentation IP; "
                         "shared configs must use real routable addresses, and private LAN IPs "
@@ -687,11 +750,17 @@ class Config:
                 site.attach_aiport_mac = normalize_mac(site.attach_aiport_mac)
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Normalize web.* settings (raises ValueError on invalid entries)."""
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
             raise ValueError(f"web.allowed_clients: {exc}") from exc
+        if self.web.admin_token and not _is_loopback_bind(self.web.bind_host):
+            raise ValueError(
+                "web.admin_token requires a loopback web.bind_host: the browser sends the "
+                "token over plain HTTP, so binding past 127.0.0.1 would expose it on the "
+                "network. Put Keystone behind HTTPS (or an SSH tunnel) for LAN access."
+            )
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -739,7 +808,9 @@ class Config:
         lpr.min_plate_chars = int(lpr.min_plate_chars)
         lpr.max_plate_chars = int(lpr.max_plate_chars)
         if not 1 <= lpr.min_plate_chars <= lpr.max_plate_chars <= 10:
-            raise ValueError("lpr.min_plate_chars/max_plate_chars must satisfy 1 <= min <= max <= 10")
+            raise ValueError(
+                "lpr.min_plate_chars/max_plate_chars must satisfy 1 <= min <= max <= 10"
+            )
         lpr.min_plate_px = int(lpr.min_plate_px)
         if not 8 <= lpr.min_plate_px <= 512:
             raise ValueError("lpr.min_plate_px must be between 8 and 512")
@@ -901,7 +972,11 @@ class Config:
             raise ValueError("aiport.animal_clip_cache_seconds must be finite and nonnegative")
         for key in ("animal_clip_positive_prompts", "animal_clip_negative_prompts"):
             prompts = getattr(ap, key)
-            if not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts):
+            if (
+                not isinstance(prompts, list)
+                or not prompts
+                or any(not isinstance(p, str) or not p.strip() for p in prompts)
+            ):
                 raise ValueError(f"aiport.{key} must be a nonempty list of text prompts")
             setattr(ap, key, [p.strip() for p in prompts])
 
@@ -983,9 +1058,13 @@ class Config:
             ("ffmpeg_transcode_rc_mode", ("bitrate", "cqp")),
         ):
             value = str(getattr(acc, field_name) or choices[0]).strip()
-            normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
+            normalized = next(
+                (choice for choice in choices if choice.lower() == value.lower()), None
+            )
             if normalized is None:
-                raise ValueError(f"acceleration.{field_name} must be one of {choices} (got {value!r})")
+                raise ValueError(
+                    f"acceleration.{field_name} must be one of {choices} (got {value!r})"
+                )
             setattr(acc, field_name, normalized)
         for field_name, default_dir in (
             ("coreml_cache_dir", "coreml_cache"),
@@ -995,7 +1074,11 @@ class Config:
             setattr(
                 acc,
                 field_name,
-                str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
+                str(
+                    Path(cache_dir).expanduser().resolve()
+                    if cache_dir
+                    else self.state_dir / default_dir
+                ),
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
@@ -1038,12 +1121,18 @@ class Config:
                 raise ValueError(f"search.translation.{key} must be a boolean")
         if isinstance(translation.backend, str):
             translation.backend = translation.backend.strip().lower()
-        if not isinstance(translation.backend, str) or translation.backend not in {"none", "dictionary", "ollama"}:
+        if not isinstance(translation.backend, str) or translation.backend not in {
+            "none",
+            "dictionary",
+            "ollama",
+        }:
             raise ValueError("search.translation.backend must be 'none', 'dictionary', or 'ollama'")
 
         timeout = translation.timeout_seconds
         if type(timeout) not in (int, float) or not 0 < timeout <= 60:
-            raise ValueError("search.translation.timeout_seconds must be greater than 0 and at most 60")
+            raise ValueError(
+                "search.translation.timeout_seconds must be greater than 0 and at most 60"
+            )
         if type(translation.cache_size) is not int or not 0 <= translation.cache_size <= 4096:
             raise ValueError("search.translation.cache_size must be an integer from 0 to 4096")
 
@@ -1056,18 +1145,24 @@ class Config:
         if ollama.base_url:
             _validate_search_ollama_url(ollama.base_url)
         if ollama.model and not _is_ollama_model_name(ollama.model):
-            raise ValueError("search.translation.ollama.model must be a model name without whitespace")
+            raise ValueError(
+                "search.translation.ollama.model must be a model name without whitespace"
+            )
         if search.uses_ollama:
             self.search_ollama_settings()
 
     def search_ollama_settings(self) -> tuple[str, str]:
         ollama = self.search.translation.ollama
         reuse_vision = self.vision.provider.strip().lower() == "ollama"
-        base_url = ollama.base_url or (self.vision.base_url if reuse_vision else VisionConfig.base_url)
+        base_url = ollama.base_url or (
+            self.vision.base_url if reuse_vision else VisionConfig.base_url
+        )
         model = ollama.model or (self.vision.model if reuse_vision else "")
         _validate_search_ollama_url(base_url)
         if not _is_ollama_model_name(model):
-            raise ValueError("search.translation.ollama.model requires an Ollama text-generation model")
+            raise ValueError(
+                "search.translation.ollama.model requires an Ollama text-generation model"
+            )
         return base_url, model
 
     def validate_vision(self) -> None:
@@ -1088,7 +1183,9 @@ class Config:
             from .vlm_openvino import normalize_openvino_model
 
             self.vision.provider = "openvino"
-            self.vision.model = normalize_openvino_model(self.vision.model, ollama_default=DEFAULT_VISION_MODEL)
+            self.vision.model = normalize_openvino_model(
+                self.vision.model, ollama_default=DEFAULT_VISION_MODEL
+            )
             self.vision.device = str(self.vision.device or "").strip()
             # One local model runs one caption at a time; more would only queue on the GPU.
             self.vision.max_concurrency = 1
@@ -1109,7 +1206,9 @@ class Config:
             if kind == "":
                 continue
             if kind not in SUBJECT_TYPES:
-                raise ValueError(f"vision.caption_object_types has invalid type {value!r}. Valid types: {valid_types}")
+                raise ValueError(
+                    f"vision.caption_object_types has invalid type {value!r}. Valid types: {valid_types}"
+                )
             if kind not in normalized:
                 normalized.append(kind)
         self.vision.caption_object_types = normalized
@@ -1144,7 +1243,9 @@ class Config:
         # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
         if self.vision.language is not None and not isinstance(self.vision.language, str):
             raise ValueError('vision.language must be text; quote YAML values such as "no"')
-        self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
+        self.vision.cross_camera_context_seconds = max(
+            0, int(self.vision.cross_camera_context_seconds)
+        )
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
         if not 0.0 <= self.vision.cross_camera_min_similarity <= 1.0:
@@ -1161,7 +1262,9 @@ class Config:
             self.faces.propagation_companion_min_similarity
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
-            raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
+            raise ValueError(
+                "faces.propagation_companion_min_similarity must be between 0.0 and 1.0"
+            )
         self.vision.provider = self.vision.provider.strip().lower()
 
 
@@ -1176,21 +1279,32 @@ def _search_env_bool(value: str) -> bool:
 
 
 def _is_ollama_model_name(value: str) -> bool:
-    return isinstance(value, str) and bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value.isprintable()
+        and not any(c.isspace() for c in value)
+    )
 
 
 def _validate_search_ollama_url(value: str) -> None:
     try:
         url = urlsplit(value if isinstance(value, str) else "")
         if (
-            url.scheme in {"http", "https"} and url.hostname and url.username is None
-            and not any(char in value for char in "?#\\") and (url.port is None or url.port > 0)
-            and value.isprintable() and not any(c.isspace() for c in value)
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and url.username is None
+            and not any(char in value for char in "?#\\")
+            and (url.port is None or url.port > 0)
+            and value.isprintable()
+            and not any(c.isspace() for c in value)
         ):
             return
     except ValueError:
         pass
-    raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
+    raise ValueError(
+        "search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment"
+    )
 
 
 def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
@@ -1215,7 +1329,11 @@ def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
                 if value is None:
                     continue  # blank YAML value keeps the field's default
                 if isinstance(getattr(site, name), list):
-                    setattr(site, name, [str(v) for v in value] if isinstance(value, list) else [str(value)])
+                    setattr(
+                        site,
+                        name,
+                        [str(v) for v in value] if isinstance(value, list) else [str(value)],
+                    )
                 elif name == "enabled":
                     site.enabled = _as_bool(str(value))
                 else:
@@ -1288,7 +1406,9 @@ def read_sites_overlay(state_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     sites = raw.get("sites") if isinstance(raw, dict) else None
-    return {k: v for k, v in sites.items() if isinstance(v, dict)} if isinstance(sites, dict) else {}
+    return (
+        {k: v for k, v in sites.items() if isinstance(v, dict)} if isinstance(sites, dict) else {}
+    )
 
 
 def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
@@ -1315,6 +1435,15 @@ def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
     return _parse_sites(mapping)
 
 
+def _is_loopback_bind(bind_host: str) -> bool:
+    """True when web.bind_host would only ever answer on the local machine."""
+    host = (bind_host or "").strip()
+    if not host:
+        # Empty means "every interface", which is exactly the exposure this rejects.
+        return False
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
 CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint", "control_fingerprint")
 # Console-addressing fields an overlay must not change for a site whose
 # credentials come from config.yaml: the key would follow the new host, and
@@ -1323,9 +1452,7 @@ CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint", "control
 ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases", "trusted_peers")
 
 
-def merge_site_mappings(
-    base: dict[str, Any], overlay: dict[str, Any]
-) -> dict[str, Any]:
+def merge_site_mappings(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Overlay GUI-managed site entries on top of config-file site entries.
 
     config.yaml defines the sites an operator wrote by hand; sites.json holds what
@@ -1358,9 +1485,7 @@ def merge_site_mappings(
     return merged
 
 
-def sanitize_sites_overlay(
-    base: dict[str, Any], overlay: dict[str, Any]
-) -> dict[str, Any]:
+def sanitize_sites_overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Strip fields from a stored overlay that would contradict config.yaml.
 
     Returns the overlay as it should be persisted: no credentials (they belong in
@@ -1408,13 +1533,17 @@ def _apply_sites_overlay(cfg: Config) -> None:
 # Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
 # value is empty, as older templates' blank-first provider fields did. Booleans are
 # covered by their cast function.
-_UNRAID_DROPDOWN_ENV = {"VISION_PROVIDER", "ACCEL_PROVIDER", "ACCEL_FFMPEG_HWACCEL", "WEB_BIND_HOST"}
+_UNRAID_DROPDOWN_ENV = {
+    "VISION_PROVIDER",
+    "ACCEL_PROVIDER",
+    "ACCEL_FFMPEG_HWACCEL",
+    "WEB_BIND_HOST",
+}
 
 
 def _format_override_value(attr: str, value: Any) -> str:
-    if (
-        attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"}
-        or (attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password")
+    if attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"} or (
+        attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password"
     ):
         return "***"
     text = str(value).lower() if isinstance(value, bool) else str(value)
@@ -1432,7 +1561,11 @@ def load_config(
     """Load YAML and environment values, optionally collecting sanitized startup messages."""
     cfg = Config()
     raw: dict[str, Any] = {}
-    path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
+    path_str = (
+        str(config_path)
+        if config_path
+        else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
+    )
     if path_str:
         path = Path(path_str).expanduser()
         if not path.is_file():
@@ -1528,8 +1661,18 @@ def load_config(
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
         ("AIPORT_ANIMAL_CLIP_CACHE_SECONDS", cfg.aiport, "animal_clip_cache_seconds", float),
-        ("AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS", cfg.aiport, "animal_clip_positive_prompts", yaml.safe_load),
-        ("AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS", cfg.aiport, "animal_clip_negative_prompts", yaml.safe_load),
+        (
+            "AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS",
+            cfg.aiport,
+            "animal_clip_positive_prompts",
+            yaml.safe_load,
+        ),
+        (
+            "AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS",
+            cfg.aiport,
+            "animal_clip_negative_prompts",
+            yaml.safe_load,
+        ),
         ("AIPORT_PACKAGE_ENABLED", cfg.aiport, "package_enabled", _as_bool),
         ("AIPORT_PACKAGE_QUANTIZATION", cfg.aiport, "package_quantization", str),
         ("AIPORT_PACKAGE_MODEL_DIR", cfg.aiport, "package_model_dir", str),
@@ -1537,7 +1680,12 @@ def load_config(
         ("AIPORT_PACKAGE_CONFIDENCE_THRESHOLD", cfg.aiport, "package_confidence_threshold", float),
         ("AIPORT_PACKAGE_CLIP_VERIFY", cfg.aiport, "package_clip_verify", _as_bool),
         ("AIPORT_PACKAGE_CLIP_MIN_MARGIN", cfg.aiport, "package_clip_min_margin", float),
-        ("AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS", cfg.aiport, "package_scan_interval_seconds", float),
+        (
+            "AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS",
+            cfg.aiport,
+            "package_scan_interval_seconds",
+            float,
+        ),
         ("AIPORT_PACKAGE_THREADS", cfg.aiport, "package_threads", int),
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
@@ -1593,7 +1741,9 @@ def load_config(
         ("SEARCH_TRANSLATION_BACKEND", cfg.search.translation, "backend", str),
         (
             "SEARCH_TRANSLATION_FALLBACK_TO_ORIGINAL",
-            cfg.search.translation, "fallback_to_original", _search_env_bool,
+            cfg.search.translation,
+            "fallback_to_original",
+            _search_env_bool,
         ),
         ("SEARCH_TRANSLATION_TIMEOUT_SECONDS", cfg.search.translation, "timeout_seconds", float),
         ("SEARCH_TRANSLATION_CACHE_SIZE", cfg.search.translation, "cache_size", int),
@@ -1721,18 +1871,22 @@ def load_config(
             in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
             if ignored:
                 source = "config.yaml" if in_yaml else "its default"
-                env_messages.append((
-                    logging.WARNING,
-                    f"Ignoring {name} because its value looks like an Unraid option list. "
-                    f"Using {key} from {source}.",
-                ))
+                env_messages.append(
+                    (
+                        logging.WARNING,
+                        f"Ignoring {name} because its value looks like an Unraid option list. "
+                        f"Using {key} from {source}.",
+                    )
+                )
             else:
                 source = "config.yaml" if in_yaml else "default"
-                env_messages.append((
-                    logging.INFO,
-                    f"{key}={_format_override_value(attr, value)} from {name} "
-                    f"({source}: {_format_override_value(attr, old)})",
-                ))
+                env_messages.append(
+                    (
+                        logging.INFO,
+                        f"{key}={_format_override_value(attr, value)} from {name} "
+                        f"({source}: {_format_override_value(attr, old)})",
+                    )
+                )
         if not ignored:
             setattr(target, attr, value)
 

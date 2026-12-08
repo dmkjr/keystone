@@ -65,7 +65,13 @@ ARCFACE_TEMPLATE = np.array(
 
 _INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
 # ONNX Model Zoo ArcFace (Apache-2.0 weights), a separate host from the InsightFace packs.
-_ONNX_MODEL_ZOO = "https://github.com/onnx/models/raw/main/validated/vision/body_analysis/arcface/model"
+# Pinned to a commit, not `main`: the sha256 pin in FaceModelSpec only catches a changed
+# file if the download still succeeds, and a moving branch can 404 or swap contents under
+# a future re-fetch. The commit is immutable, so the URL keeps resolving to the audited bytes.
+_ONNX_MODEL_ZOO = (
+    "https://github.com/onnx/models/raw/c5cae0f1942c8d7727372c7b1f6b485aa39e4421"
+    "/validated/vision/body_analysis/arcface/model"
+)
 _OPENCV_ZOO_MODELS = (
     "https://media.githubusercontent.com/media/opencv/opencv_zoo/"
     "48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
@@ -137,9 +143,12 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
     # so switching recognizers invalidates every stored template and the gallery must be
     # rebuilt. Measured on InsightFace's own protocol R100@Glint360K leads R50@WebFace600K
     # by ~0.3 points at FMR 1e-4: a real gain, not a step change.
+    #
+    # member is the path below _ONNX_MODEL_ZOO, which already ends in .../arcface/model, so
+    # it is the bare filename -- not "arcface_r100/arcfaceresnet100-8.onnx", which 404s.
     "arcface_r100": FaceModelSpec(
         None,
-        "arcface_r100/arcfaceresnet100-8.onnx",
+        "arcfaceresnet100-8.onnx",
         "f3a6bc281e72f88862f5748b53be3d76b3b48f8f1ab1f4a537941bdc4e1b01da",
         base_url=_ONNX_MODEL_ZOO,
     ),
@@ -934,9 +943,10 @@ def _probeable(session: Any) -> Any:
 
     Keystone hands the analyzer a ``GuardedSession`` wrapper whose ``run()`` records
     success and can fall back to CPU. Probing through it would trip that accounting, so
-    the probe runs against the wrapped session instead. A test double that implements
-    neither ``run()`` nor a wrapper is not probeable, and keeps the historical scale --
-    which is correct for every recognizer Keystone has always shipped.
+    the probe runs against the wrapped session instead. A session that cannot be run at
+    all (a test double, or a provider stub) is not probeable; the caller keeps the
+    historical normalized scale, which is correct for every recognizer Keystone has
+    always shipped and is the only safe default when the graph is unknown.
     """
     from .ort_runtime import GuardedSession
 
@@ -962,47 +972,51 @@ def _graph_normalizes_input(session: Any) -> bool:
     Probe images are deterministic gradients plus noise, so the answer does not depend on
     a real face being available at load time.
     """
+    target = _probeable(session)
+    if target is None:
+        # Nothing safe to run against: keep the historical normalized scale.
+        return False
+    inp = target.get_inputs()[0]
+    if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
+        return False
+    out_name = target.get_outputs()[0].name
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0:ALIGNED_FACE_SIZE, 0:ALIGNED_FACE_SIZE]
+    base = np.sin(xx / 9.0) * 40.0 + np.cos(yy / 7.0) * 40.0 + 128.0
+
+    def _embed(scale: str) -> np.ndarray:
+        rows = []
+        for offset in (0.0, 41.0, -67.0, 19.0):
+            pixels = np.clip(base + offset + rng.normal(0.0, 16.0, base.shape), 0.0, 255.0)
+            hwc = np.stack([pixels] * 3, axis=-1).astype(np.float32)
+            raw = np.ascontiguousarray(hwc.transpose(2, 0, 1)[None])
+            blob = raw if scale == "raw" else np.ascontiguousarray((raw - 127.5) / 127.5, dtype=np.float32)
+            out = np.asarray(target.run([out_name], {inp.name: blob})[0], dtype=np.float64)
+            vec = out.ravel()
+            norm = np.linalg.norm(vec)
+            if not np.isfinite(norm) or norm <= 0:
+                raise ValueError("degenerate probe response")
+            rows.append(vec / norm)
+        return np.stack(rows)
+
+    def _mean_pairwise(vecs: np.ndarray) -> float:
+        gram = vecs @ vecs.T
+        off = gram[~np.eye(len(gram), dtype=bool)]
+        return float(off.mean())
+
     try:
-        target = _probeable(session)
-        if target is None:
-            return False
-        inp = target.get_inputs()[0]
-        if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
-            return False
-        out_name = target.get_outputs()[0].name
-        rng = np.random.default_rng(0)
-        yy, xx = np.mgrid[0:ALIGNED_FACE_SIZE, 0:ALIGNED_FACE_SIZE]
-        base = np.sin(xx / 9.0) * 40.0 + np.cos(yy / 7.0) * 40.0 + 128.0
-
-        def _embed(scale: str) -> np.ndarray:
-            rows = []
-            for offset in (0.0, 41.0, -67.0, 19.0):
-                pixels = np.clip(base + offset + rng.normal(0.0, 16.0, base.shape), 0.0, 255.0)
-                hwc = np.stack([pixels] * 3, axis=-1).astype(np.float32)
-                raw = np.ascontiguousarray(hwc.transpose(2, 0, 1)[None])
-                blob = raw if scale == "raw" else np.ascontiguousarray((raw - 127.5) / 127.5, dtype=np.float32)
-                out = np.asarray(target.run([out_name], {inp.name: blob})[0], dtype=np.float64)
-                vec = out.ravel()
-                norm = np.linalg.norm(vec)
-                if not np.isfinite(norm) or norm <= 0:
-                    raise ValueError("degenerate probe response")
-                rows.append(vec / norm)
-            return np.stack(rows)
-
-        def _mean_pairwise(vecs: np.ndarray) -> float:
-            gram = vecs @ vecs.T
-            off = gram[~np.eye(len(gram), dtype=bool)]
-            return float(off.mean())
-
         normalized_spread = _mean_pairwise(_embed("normalized"))
         raw_spread = _mean_pairwise(_embed("raw"))
-        # Whichever scale keeps the probes apart is the one the graph expects.
-        return raw_spread < normalized_spread
-    except Exception:  # noqa: BLE001 - a probe that cannot run must not block startup
-        # Loud on purpose: a probe that fails here silently selects the normalized scale,
-        # which for a self-normalizing graph collapses every embedding toward 1.0.
-        LOG.warning("Face input-scale probe failed; assuming normalized input", exc_info=True)
-        return False
+    except Exception:  # noqa: BLE001 - see below: a probe that ran but failed must not guess
+        # Loud, and fatal. Guessing "normalized" is the one wrong answer with a safety
+        # consequence: for a self-normalizing graph it double-normalizes, collapsing every
+        # embedding toward 1.0, so an unknown face can match an enrolled one. Failing
+        # closed (recognizer unusable, event unannotated) is safer than silently
+        # mis-identifying people.
+        LOG.error("Face input-scale probe failed; refusing to guess the input scale", exc_info=True)
+        raise
+    # Whichever scale keeps the probes apart is the one the graph expects.
+    return raw_spread < normalized_spread
 
 
 class ArcFaceEmbedder:

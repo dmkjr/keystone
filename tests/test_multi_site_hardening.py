@@ -1645,14 +1645,19 @@ async def test_worker_session_cache_keyed_by_host_and_fingerprint(tmp_path, monk
 # --------------------------------------------- LAN bind vs the plain-HTTP token
 
 
-def test_admin_token_requires_a_loopback_bind():
-    """web.admin_token crosses the wire over plain HTTP, so it must not bind to the LAN."""
+def test_admin_token_is_dropped_on_a_non_loopback_bind():
+    """web.admin_token crosses the wire over plain HTTP, so it must not survive a LAN bind.
+
+    The token is dropped rather than raising: a non-loopback bind is deliberate on the
+    Home Assistant add-on and a bridged AI Port compose, and refusing to start there
+    would silence detection over a config choice.
+    """
     for bind in ("0.0.0.0", "", "192.0.2.10", "::"):
         cfg = Config()
         cfg.web.admin_token = "secret-token"
         cfg.web.bind_host = bind
-        with pytest.raises(ValueError, match="loopback web.bind_host"):
-            cfg.validate_web()
+        cfg.validate_web()
+        assert cfg.web.admin_token == "", f"token must be dropped for bind {bind!r}"
 
 
 def test_admin_token_is_allowed_on_loopback_binds():
@@ -1671,11 +1676,13 @@ def test_lan_bind_without_a_token_still_loads():
     assert cfg.web.admin_token == ""
 
 
-def test_load_config_rejects_token_with_lan_bind(tmp_path):
+def test_load_config_drops_token_with_lan_bind(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("web:\n  bind_host: 0.0.0.0\n  admin_token: secret-token\n")
-    with pytest.raises(ValueError, match="loopback web.bind_host"):
-        load_config(path)
+    cfg = load_config(path)
+    # Loads fine, but the token is gone: it would travel over plain HTTP.
+    assert cfg.web.bind_host == "0.0.0.0"
+    assert cfg.web.admin_token == ""
 
 
 def test_load_config_accepts_lan_bind_without_token(tmp_path):

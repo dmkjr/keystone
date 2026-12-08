@@ -756,11 +756,20 @@ class Config:
         except ValueError as exc:
             raise ValueError(f"web.allowed_clients: {exc}") from exc
         if self.web.admin_token and not _is_loopback_bind(self.web.bind_host):
-            raise ValueError(
-                "web.admin_token requires a loopback web.bind_host: the browser sends the "
-                "token over plain HTTP, so binding past 127.0.0.1 would expose it on the "
-                "network. Put Keystone behind HTTPS (or an SSH tunnel) for LAN access."
+            # The browser sends this token over plain HTTP, so a non-loopback bind would
+            # put it on the network. Drop the token rather than the service: refusing to
+            # start would take down every deployment that binds off-loopback on purpose
+            # (the Home Assistant add-on, a bridged AI Port compose), and a config typo
+            # should not silence detection. Admin site edits are then unavailable over
+            # plain HTTP, which is the safe reading; put Keystone behind HTTPS or an SSH
+            # tunnel to get them back.
+            LOG.warning(
+                "web.admin_token ignored: web.bind_host %r is not loopback, so the token "
+                "would travel over plain HTTP. Admin site edits are disabled until Keystone "
+                "is reached over HTTPS or a tunnel.",
+                self.web.bind_host,
             )
+            self.web.admin_token = ""
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""

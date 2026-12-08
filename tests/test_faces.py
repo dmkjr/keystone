@@ -7,6 +7,7 @@ import hashlib
 import io
 import math
 import os
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -1017,9 +1018,19 @@ def test_arcface_r100_is_registered_and_points_at_the_model_zoo():
     spec = face_mod.RECOGNIZER_MODELS["arcface_r100"]
     assert spec.pack is None
     assert spec.base_url == face_mod._ONNX_MODEL_ZOO
-    assert spec.url == f"{face_mod._ONNX_MODEL_ZOO}/arcface_r100/arcfaceresnet100-8.onnx"
+    # _ONNX_MODEL_ZOO already ends in .../arcface/model, so the member is the bare file.
+    # A nested "arcface_r100/" segment here 404s; this asserts the path that resolves.
+    assert spec.url == f"{face_mod._ONNX_MODEL_ZOO}/arcfaceresnet100-8.onnx"
     assert spec.filename == "arcfaceresnet100-8.onnx"
     assert len(spec.sha256) == 64
+
+
+def test_the_model_zoo_url_is_pinned_to_an_immutable_commit():
+    """A moving `main` can 404 or swap bytes under a future re-fetch; pin the commit."""
+    url = face_mod.RECOGNIZER_MODELS["arcface_r100"].url
+    assert "/raw/main/" not in url, "model URL must not track the moving main branch"
+    # GitHub raw commits are 40-hex shas.
+    assert re.search(r"/raw/[0-9a-f]{40}/", url), f"expected a pinned commit in {url}"
 
 
 def test_base_url_does_not_disturb_the_existing_model_urls():
@@ -1197,3 +1208,39 @@ def test_the_two_scales_are_distinguishable_on_a_real_image():
     raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
     normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
     assert not np.allclose(raw, normalized)
+
+
+def test_a_probe_that_fails_does_not_guess_the_scale():
+    """A probe that ran but blew up must fail closed, never fall back to normalized.
+
+    Guessing "normalized" for a self-normalizing graph double-normalizes every blob,
+    collapsing all embeddings toward 1.0 -- so an unknown face could match an enrolled
+    one. Refusing to identify anyone is the safe failure.
+    """
+
+    class _BrokenProbe:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            raise RuntimeError("provider exploded mid-probe")
+
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        face_mod._graph_normalizes_input(_BrokenProbe())
+
+
+def test_an_unprobeable_session_keeps_the_historical_scale():
+    """A session that cannot be run at all is not a probe failure; it keeps the default."""
+
+    class _NoRun:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    # No run(): nothing safe to execute, so the historical normalized scale stands.
+    assert face_mod._graph_normalizes_input(_NoRun()) is False

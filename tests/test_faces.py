@@ -1129,9 +1129,12 @@ class _FakeSession:
         in_range = bool(np.abs(blob).max() <= 1.5)
         wants_normalized = not self._self
         if in_range == wants_normalized:
-            # Correct scale: a varied, input-dependent response.
-            vec = blob.reshape(-1)[: face_mod.FACE_EMBED_DIM]
-            vec = vec + np.linspace(0.0, 1.0, vec.size) * 0.01
+            # Correct scale: a varied, input-dependent response. Each distinct input must map
+            # to a genuinely different direction, or the probe's spread measures nothing.
+            # Hash the blob so unrelated inputs land far apart, as a real graph does.
+            seed = int(abs(blob[0, 0, 0, 0].mean()) * 1_000_003) % (2**31)
+            vec = np.random.default_rng(seed).standard_normal(face_mod.FACE_EMBED_DIM)
+            vec += blob.reshape(-1)[: face_mod.FACE_EMBED_DIM] * 0.01
         else:
             # Wrong scale: saturation collapses the response to a near-constant vector.
             vec = np.full(face_mod.FACE_EMBED_DIM, 1.0)
@@ -1173,8 +1176,8 @@ def test_probe_rejects_an_unexpected_input_shape():
 def test_embedder_scales_raw_for_a_self_normalizing_graph():
     """The embedder must not double-normalize: that collapses every embedding to ~1.0."""
     session = _FakeSession(self_normalizes=True)
-    embedder = face_mod.ArcFaceEmbedder(session)
-    assert embedder._normalizes_in_graph is True
+    embedder = face_mod.ArcFaceEmbedder(session, input_scale="raw")
+    assert embedder._caller_normalizes is False
     session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
     face = Image.new("RGB", (112, 112), (200, 100, 50))
     embedder.embed([face])
@@ -1188,8 +1191,8 @@ def test_embedder_scales_raw_for_a_self_normalizing_graph():
 
 def test_embedder_still_normalizes_for_an_insightface_graph():
     session = _FakeSession(self_normalizes=False)
-    embedder = face_mod.ArcFaceEmbedder(session)
-    assert embedder._normalizes_in_graph is False
+    embedder = face_mod.ArcFaceEmbedder(session, input_scale="normalized")
+    assert embedder._caller_normalizes is True
     session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
     face = Image.new("RGB", (112, 112), (200, 100, 50))
     embedder.embed([face])
@@ -1244,3 +1247,108 @@ def test_an_unprobeable_session_keeps_the_historical_scale():
 
     # No run(): nothing safe to execute, so the historical normalized scale stands.
     assert face_mod._graph_normalizes_input(_NoRun()) is False
+
+
+def test_a_declared_scale_survives_an_unprobeable_graph():
+    """A graph that cannot be probed keeps its declared scale rather than failing closed."""
+
+    class _NoRun:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    for declared in ("raw", "normalized"):
+        assert face_mod._confirm_input_scale(_NoRun(), declared) == declared
+
+
+def test_a_probe_that_runs_and_fails_refuses_to_load():
+    """A probe that raised is not the same as one that could not run: refuse, do not guess.
+
+    Guessing is the answer with a safety consequence. For a self-normalizing graph the wrong
+    scale double-normalizes, collapsing every embedding toward 1.0, so an unknown face could
+    match an enrolled one.
+    """
+
+    class _Broken:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            raise RuntimeError("provider exploded mid-probe")
+
+    with pytest.raises(ValueError, match="probe failed"):
+        face_mod._confirm_input_scale(_Broken(), "raw")
+
+
+def test_a_probe_that_contradicts_the_spec_refuses_to_load():
+    """A confident probe that disagrees with the spec means the file is not what it claims."""
+
+    class _Lies:
+        """Claims to want normalized input but separates inputs only under raw pixels."""
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            blob = np.asarray(feed["data"], dtype=np.float64)
+            raw_scale = bool(np.abs(blob).max() > 1.5)
+            if raw_scale:
+                seed = int(abs(blob[0, 0, 0, 0].mean()) * 1_000_003) % (2**31)
+                vec = np.random.default_rng(seed).standard_normal(face_mod.FACE_EMBED_DIM)
+            else:
+                vec = np.full(face_mod.FACE_EMBED_DIM, 1.0)
+            return [vec.reshape(1, -1)]
+
+    # Declared "normalized" but the graph only separates under raw: refuse.
+    with pytest.raises(ValueError, match="disagrees with the model spec"):
+        face_mod._confirm_input_scale(_Lies(), "normalized")
+    # Declared "raw" matches what the graph does: loads.
+    assert face_mod._confirm_input_scale(_Lies(), "raw") == "raw"
+
+
+def test_an_inconclusive_probe_keeps_the_declared_scale():
+    """A measurement with no separation is noise, not evidence against the spec."""
+
+    class _Flat:
+        """Separates inputs equally under both scales, so the probe learns nothing."""
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    for declared in ("raw", "normalized"):
+        assert face_mod._confirm_input_scale(_Flat(), declared) == declared
+
+
+def test_every_registered_recognizer_declares_a_valid_scale():
+    """The declared scale is what a graph falls back to, so every entry must name one."""
+    for name, spec in face_mod.RECOGNIZER_MODELS.items():
+        assert spec.input_scale in ("raw", "normalized"), f"{name} declares {spec.input_scale!r}"
+    # The ONNX Model Zoo export is the one graph here that normalizes its own input.
+    assert face_mod.RECOGNIZER_MODELS["arcface_r100"].input_scale == "raw"
+    assert face_mod.RECOGNIZER_MODELS["w600k_r50"].input_scale == "normalized"
+
+
+def test_an_invalid_declared_scale_is_rejected():
+    class _NoRun:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    with pytest.raises(ValueError, match="input_scale"):
+        face_mod._confirm_input_scale(_NoRun(), "sideways")

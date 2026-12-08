@@ -1026,7 +1026,7 @@ _PROBE_MIN_MARGIN = 0.05
 # The probe drives the CoreML session several times and is a load-time decision, not request
 # work, so its answer is remembered per session. Keyed on the session's own identity via a
 # weak reference so a discarded session does not pin memory or collide on a recycled id().
-_SCALE_DECISIONS: "weakref.WeakKeyDictionary[Any, tuple[str, str]]" = weakref.WeakKeyDictionary()
+_SCALE_DECISIONS: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
 
 
 def _confirm_input_scale(session: Any, declared: str) -> str:

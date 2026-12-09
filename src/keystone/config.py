@@ -404,6 +404,7 @@ class SttConfig:
     timeout_seconds: float = 90.0
     max_audio_seconds: float = 120.0
     cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
+    window_seconds: float = 0.0  # openai only: JSON text with approximate window timestamps
 
 
 @dataclass
@@ -428,6 +429,12 @@ class LprConfig:
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
     # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
     plate_formats: list[str] = field(default_factory=lambda: ["us"])
+    reader: str = "local"  # AI Key only
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = ""
+    openai_api_key: str = field(default="", repr=False)
+    openai_max_crops: int = 3
+    openai_timeout_seconds: float = 20.0
 
 
 @dataclass
@@ -461,6 +468,27 @@ DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 
 
+@dataclass(frozen=True)
+class OnvifMotionSource:
+    events_url: str
+    username: str = ""
+    password_env: str = ""
+    source_token: str = ""
+
+    def __post_init__(self) -> None:
+        from .onvif_events import onvif_endpoint_url
+
+        if not all(isinstance(v, str) for v in (
+            self.events_url, self.username, self.password_env, self.source_token
+        )):
+            raise ValueError("ONVIF motion source fields must be strings")
+        onvif_endpoint_url(self.events_url)
+        if self.password_env and (
+            not self.username or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.password_env)
+        ):
+            raise ValueError("password_env requires a username and an environment variable name")
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -488,11 +516,21 @@ class AiPortConfig:
     detector_threads: int = 2
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
+    camera_motion_events: str = "off"
+    onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
     # use the analyzer frames.
     snapshot_max_width: int = 1920
+    # Snapshot-resolution crops scanned per analyzed frame around small unexplained foreground
+    # motion (0 = off, max 4). Each crop costs one extra YOLOX inference.
+    motion_crops: int = 0
+    # Protect object types kept from motion crops (default: ["animal"]; allowed: animal, person, vehicle).
+    motion_crop_types: list[str] = field(default_factory=lambda: ["animal"])
+    # When motion_crops > 0 and "animal" is active, also classify small unexplained foreground
+    # motion blobs with the shared CLIP encoder to catch wildlife COCO YOLOX misses (e.g. squirrels).
+    motion_crop_clip_animals: bool = True
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
@@ -794,6 +832,13 @@ class Config:
         stt.max_audio_seconds = float(stt.max_audio_seconds)
         if stt.timeout_seconds <= 0 or stt.max_audio_seconds <= 0:
             raise ValueError("stt.timeout_seconds and stt.max_audio_seconds must be > 0")
+        window_error = "stt.window_seconds must be 0 or between 1 and 30 seconds"
+        try:
+            stt.window_seconds = float(stt.window_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(window_error) from exc
+        if stt.window_seconds != 0 and not 1 <= stt.window_seconds <= 30:
+            raise ValueError(window_error)
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
@@ -833,6 +878,21 @@ class Config:
             raise ValueError("lpr.stationary_cooldown_seconds must be >= 0")
         lpr.stationary_cooldown_seconds = int(cooldown)
         lpr.plate_formats = normalize_plate_formats(lpr.plate_formats)
+        lpr.reader = str(lpr.reader).strip().lower()
+        if lpr.reader not in {"local", "openai"}:
+            raise ValueError("lpr.reader must be 'local' or 'openai'")
+        if lpr.enabled and lpr.reader == "openai":
+            lpr.openai_model = str(lpr.openai_model or "").strip()
+            lpr.openai_base_url = str(lpr.openai_base_url or "").strip()
+            lpr.openai_api_key = str(lpr.openai_api_key or "").strip()
+            lpr.openai_max_crops = int(lpr.openai_max_crops)
+            lpr.openai_timeout_seconds = float(lpr.openai_timeout_seconds)
+            if not lpr.openai_model or not lpr.openai_base_url:
+                raise ValueError("lpr.openai_model and lpr.openai_base_url are required for the OpenAI plate reader")
+            if lpr.openai_max_crops < 1:
+                raise ValueError("lpr.openai_max_crops must be >= 1")
+            if not math.isfinite(lpr.openai_timeout_seconds) or lpr.openai_timeout_seconds <= 0:
+                raise ValueError("lpr.openai_timeout_seconds must be finite and > 0")
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -966,6 +1026,32 @@ class Config:
 
     def validate_aiport_animals(self) -> None:
         ap = self.aiport
+        raw_crops = ap.motion_crops
+        if isinstance(raw_crops, str):
+            raw_crops = int(raw_crops.strip())
+        if isinstance(raw_crops, bool) or not isinstance(raw_crops, int) or not 0 <= raw_crops <= 4:
+            raise ValueError(f"aiport.motion_crops must be an integer between 0 and 4 (got {ap.motion_crops!r})")
+        ap.motion_crops = raw_crops
+        raw_types = ap.motion_crop_types
+        if isinstance(raw_types, str):
+            raw_types = _as_str_list(raw_types)
+        if not isinstance(raw_types, list) or not raw_types:
+            raise ValueError("aiport.motion_crop_types must be a nonempty list of object types")
+        valid_crop_types = {"animal", "person", "vehicle"}
+        norm_types: list[str] = []
+        for item in raw_types:
+            if not isinstance(item, str) or item.strip().lower() not in valid_crop_types:
+                raise ValueError(
+                    f"aiport.motion_crop_types entries must be in {sorted(valid_crop_types)} (got {item!r})"
+                )
+            val = item.strip().lower()
+            if val not in norm_types:
+                norm_types.append(val)
+        ap.motion_crop_types = norm_types
+        if isinstance(ap.motion_crop_clip_animals, str):
+            ap.motion_crop_clip_animals = _as_bool(ap.motion_crop_clip_animals)
+        if not isinstance(ap.motion_crop_clip_animals, bool):
+            raise ValueError("aiport.motion_crop_clip_animals must be a boolean")
         if isinstance(ap.animal_clip_verify, str):
             ap.animal_clip_verify = _as_bool(ap.animal_clip_verify)
         if not isinstance(ap.animal_clip_verify, bool):
@@ -1281,6 +1367,17 @@ def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _as_str_list(val: str) -> list[str]:
+    text = val.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        parsed = yaml.safe_load(text)
+        if isinstance(parsed, list):
+            return [str(item).strip() for item in parsed if str(item).strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
 def _search_env_bool(value: str) -> bool:
     if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
         raise ValueError("search translation environment settings must be boolean")
@@ -1381,6 +1478,21 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
+def _parse_onvif_motion_sources(raw: Any) -> dict[str, OnvifMotionSource]:
+    if not isinstance(raw, dict):
+        raise ValueError("aiport.onvif_motion_sources must map paired camera MACs to source settings")
+    parsed: dict[str, OnvifMotionSource] = {}
+    for mac, settings in raw.items():
+        key = normalize_mac(str(mac))
+        if key in parsed or not isinstance(settings, dict):
+            raise ValueError(f"Invalid or duplicate ONVIF motion source for {mac!r}")
+        try:
+            parsed[key] = OnvifMotionSource(**settings)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid aiport.onvif_motion_sources entry for {mac!r}: {exc}") from exc
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix: str = "") -> None:
     field_names = {item.name for item in fields(obj)}
     for key, value in data.items():
@@ -1394,6 +1506,13 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             setattr(obj, key, _parse_cameras(value, unknown_keys))
         elif isinstance(obj, Config) and key == "sites" and isinstance(value, dict):
             setattr(obj, key, _parse_sites(value))
+        elif isinstance(obj, AiPortConfig) and key == "camera_motion_events":
+            mode = "off" if value is False else value
+            if mode not in ("auto", "off"):
+                raise ValueError("aiport.camera_motion_events must be auto or off")
+            obj.camera_motion_events = mode
+        elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
+            obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
             setattr(obj, key, _parse_vehicles(value))
         elif isinstance(current, Path):
@@ -1653,6 +1772,9 @@ def load_config(
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
+        ("AIPORT_MOTION_CROPS", cfg.aiport, "motion_crops", int),
+        ("AIPORT_MOTION_CROP_TYPES", cfg.aiport, "motion_crop_types", _as_str_list),
+        ("AIPORT_MOTION_CROP_CLIP_ANIMALS", cfg.aiport, "motion_crop_clip_animals", _as_bool),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
         ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),
         ("AIPORT_AUDIO_VAD_AUTO_DOWNLOAD", cfg.aiport, "audio_vad_auto_download", _as_bool),
@@ -1841,6 +1963,7 @@ def load_config(
         ("STT_API_KEY", cfg.stt, "api_key", str),
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
+        ("STT_WINDOW_SECONDS", cfg.stt, "window_seconds", float),
         ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
         ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
         ("LPR_DETECTOR", cfg.lpr, "detector", str),
@@ -1856,6 +1979,12 @@ def load_config(
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
         ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
+        ("LPR_READER", cfg.lpr, "reader", str),
+        ("LPR_OPENAI_BASE_URL", cfg.lpr, "openai_base_url", str),
+        ("LPR_OPENAI_MODEL", cfg.lpr, "openai_model", str),
+        ("LPR_OPENAI_API_KEY", cfg.lpr, "openai_api_key", str),
+        ("LPR_OPENAI_MAX_CROPS", cfg.lpr, "openai_max_crops", int),
+        ("LPR_OPENAI_TIMEOUT", cfg.lpr, "openai_timeout_seconds", float),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),

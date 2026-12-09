@@ -11,13 +11,13 @@
   <Project>https://keystone.armstr.ng</Project>
   <DonateText>Keystone is free. If it's useful to you, you can support it with a tip.</DonateText>
   <DonateLink>https://keystone.armstr.ng/support/</DonateLink>
-  <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Keystone brings plain-English Find Anything search, event descriptions, speech transcripts, license plate reading, face recognition, Enhance Face, and smart detections for third-party cameras into Protect.&#xD;
+  <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Keystone brings plain-English Find Anything search, event descriptions, speech transcripts, license plate reading, face recognition, Enhance Face, and smart detections for third-party cameras into Protect. Built by Colin Armstrong (https://armstr.ng).&#xD;
 &#xD;
 Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, pick which features you want, then adopt the AI Key in UniFi Protect under UniFi Devices and enable Basic Understanding (on Protect 7.4+, toggle Basic Understanding Off then On and click Apply Changes, or use Selected Only; on Protect 7.3, enable Basic Object Recognition, AI Summary, and Speech-to-Text) under Protect → Settings → Intelligence.&#xD;
 &#xD;
 Find Anything, Speech-to-Text, License Plates, and Enhance Face are on by default in this template; Face Recognition (InsightFace non-commercial weights) and the virtual AI Port are opt-in below. Event descriptions use a vision server (Ollama, OpenAI-compatible, OpenAI, or Anthropic) or, with the -intel image, the built-in openvino caption model; set Vision provider to disabled (or leave the vision URL blank with the default Ollama provider) to skip descriptions while Find Anything search still works.&#xD;
 &#xD;
-Find Anything uses the bundled PostgreSQL database by default. To use an existing server, open Advanced View and set External PostgreSQL host and password. See the README for database and network setup. Other settings are in config.yaml under the appdata path. Non-empty template fields override it.&#xD;
+Find Anything uses the bundled PostgreSQL database by default. To use an existing server, open Advanced View and set External PostgreSQL host and password. See https://keystone.armstr.ng/docs/install/unraid/ for database and network setup. Other settings are in config.yaml under the appdata path. Non-empty template fields override it.&#xD;
 &#xD;
 For Intel GPU acceleration, switch Repository to ghcr.io/seearms/keystone-aio:latest-intel (or :edge-intel before the next versioned release is tagged) and add a Device with /dev/dri as the host and container path. Keystone automatically adds the render and card device groups when it starts. For AI Port hardware video decode, set FFmpeg hardware acceleration to auto or set acceleration.ffmpeg_hwaccel to auto in config.yaml.&#xD;
 &#xD;

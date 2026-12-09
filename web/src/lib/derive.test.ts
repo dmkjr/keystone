@@ -691,11 +691,93 @@ describe("services", () => {
     expect(health.detail).toBe("7 of 8 services healthy")
   })
 
+  it("names AI Port cameras whose analysis fell behind live video", () => {
+    const lagging = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerLagMs: 9_000 },
+      { name: "Garage", analyzerLagMs: 16_400 },
+      { name: "Porch", analyzerLagMs: 4_999 },
+    ] } }
+    expect(service("aiport", lagging, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (16 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector.",
+    })
+    const healthy = { ...status, aiport: { ...status.aiport, pairedCameras: [{ name: "Porch", analyzerLagMs: 5_000 }] } }
+    expect(service("aiport", healthy, [])).toMatchObject({
+      tone: "warn", state: "Analysis behind", notice: expect.stringContaining("on Porch (5 s)"),
+    })
+  })
+
+  it("keeps the AI Port online below five recently skipped frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", framesDropped: 100, analyzerDroppedRecent: 4 },
+    ] } }
+    const aiport = service("aiport", input, [])
+    expect(aiport).toMatchObject({ tone: "ok", state: "Online" })
+    expect(aiport.notice).toBeUndefined()
+  })
+
+  it("warns when an AI Port camera recently skipped five frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", analyzerDroppedRecent: 5 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "Analysis behind",
+      notice: "In the last five minutes, analysis skipped frames to stay live on Porch (5 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
+  it("combines AI Port analysis notices and lists each camera only once", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerDroppedRecent: 10 },
+      { name: "Garage", analyzerLagMs: 5_000, analyzerDroppedRecent: 8 },
+      { name: "Porch", analyzerLagMs: 4_999, analyzerDroppedRecent: 6 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (5 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector. In the last five minutes, analysis skipped frames to stay live on Porch (6 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
     expect(services).toHaveLength(8)
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
+  })
+
+  it("warns when paired cameras need H.264 for live view and recording", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", avcIncompatible: true },
+      { name: "Garage", avcIncompatible: true },
+      { name: "Porch", analyzerLagMs: 9_000 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "H.264 required",
+      notice: expect.stringContaining(
+        "High live view and recording are unavailable on Back gate, Garage because the main stream is not H.264. "
+        + "Set the camera's main stream encoding to H.264.",
+      ),
+    })
+  })
+
+  it("keeps the H.264 notice when an analyzer stall or connection error takes priority", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Garage", avcIncompatible: true, analyzerStalled: true },
+    ] } }
+    const notice = expect.stringContaining("High live view and recording are unavailable on Garage because the main stream is not H.264.")
+    expect(service("aiport", input, [])).toMatchObject({ tone: "warn", state: "No analyzed frames", notice })
+    const disconnected = { ...input, aiport: { ...input.aiport, connected: false, lastError: "Connection failed" } }
+    expect(service("aiport", disconnected, [])).toMatchObject({ tone: "error", state: "Error", notice })
   })
 
   it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
@@ -742,6 +824,25 @@ describe("cameras", () => {
       { id: "021122334401", name: "Front Porch", showId: true },
       { id: "021122334402", name: "021122334402", showId: false },
     ])
+  })
+
+  it("includes the H.264 relay warning with diagnostic details when available", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", avcIncompatible: true, relayError: "VA-API could not open the encoder" },
+          { deviceId: "b", avcIncompatible: true },
+          { deviceId: "c", relayRunning: true },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { state: "idle", relayWarning: "VA-API could not open the encoder" },
+      { state: "idle", relayWarning: expect.stringContaining("H.264") },
+      { state: "live", relayWarning: null },
+    ])
+    expect(cameraTotals(cameras).streaming).toBe(1)
   })
 
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {

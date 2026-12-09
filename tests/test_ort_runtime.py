@@ -312,14 +312,15 @@ def test_create_onnx_session_openvino_auto_and_cache_dir(
     )
     assert openvino_available() is True
     assert cache_dir.is_dir()
-    assert label == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
-    assert extract_openvino_device(label) == "AUTO:GPU,CPU"
+    # Without the openvino package to probe devices, AUTO still drops CPU (#235).
+    assert label == "OpenVINOExecutionProvider(AUTO:GPU)"
+    assert extract_openvino_device(label) == "AUTO:GPU"
     assert len(env.calls) == 1
     call = env.calls[0]
     assert call["providers"] == [OPENVINO_EP, CPU_EP]
     assert call["provider_options"] == [
         {
-            "device_type": "AUTO:GPU,CPU",
+            "device_type": "AUTO:GPU",
             "num_of_threads": "4",
             "cache_dir": str(cache_dir),
             "precision": "FP16",
@@ -443,6 +444,8 @@ def test_create_onnx_session_retries_on_silent_cpu_fallback_from_load_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     calls: list[dict[str, Any]] = []
+    first_session_ref: weakref.ReferenceType[Any] | None = None
+    first_released_before_retry = False
 
     class _SilentFallbackOrt:
         class GraphOptimizationLevel:
@@ -463,10 +466,14 @@ def test_create_onnx_session_retries_on_silent_cpu_fallback_from_load_config(
                 providers: list[str] | None = None,
                 provider_options: list[dict[str, Any]] | None = None,
             ) -> None:
+                nonlocal first_session_ref, first_released_before_retry
+                if first_session_ref is not None:
+                    first_released_before_retry = first_session_ref() is None
                 calls.append({"providers": list(providers or []), "opts": provider_options})
                 if provider_options and "load_config" in (provider_options[0] or {}):
                     # Mimic ORT silently catching the EP init error and returning a CPU session.
                     self._providers = [CPU_EP]
+                    first_session_ref = weakref.ref(self)
                 else:
                     self._providers = list(providers or [CPU_EP])
 
@@ -486,6 +493,7 @@ def test_create_onnx_session_retries_on_silent_cpu_fallback_from_load_config(
     assert label == "OpenVINOExecutionProvider(GPU)"
     assert sess.get_providers() == [OPENVINO_EP, CPU_EP]
     assert len(calls) == 2
+    assert first_released_before_retry is True
     assert "load_config" in calls[0]["opts"][0]
     assert "load_config" not in calls[1]["opts"][0]
     assert "retrying OpenVINO without load_config" in caplog.text
@@ -619,18 +627,28 @@ def test_create_onnx_session_silent_cpu_fallback_label(
         ("GPU", ["CPU", "GPU.0"], "GPU", False),
         ("GPU.1", ["CPU", "GPU.0"], None, True),
         ("NPU", ["CPU", "NPU"], "NPU", False),
-        ("AUTO:GPU,CPU", ["CPU", "GPU"], "AUTO:GPU,CPU", False),
-        ("AUTO:NPU,GPU,CPU", ["CPU", "NPU"], "AUTO:NPU,CPU", False),
+        # With an accelerator, AUTO drops CPU so OpenVINO can't compile on its CPU plugin (#235).
+        ("AUTO:GPU,CPU", ["CPU", "GPU"], "GPU", False),
+        ("AUTO:NPU,GPU,CPU", ["CPU", "NPU"], "NPU", False),
+        ("AUTO:NPU,GPU,CPU", ["CPU", "GPU", "NPU"], "AUTO:NPU,GPU", False),
+        ("AUTO", ["CPU", "GPU"], "GPU", False),
         ("AUTO:NPU,GPU", ["CPU", "GPU"], "GPU", False),
+        # Bare GPU means GPU.0, so several GPUs stay in AUTO, which prefers the discrete one.
+        ("AUTO:GPU,CPU", ["CPU", "GPU.0", "GPU.1"], "AUTO:GPU", False),
+        ("AUTO", ["CPU", "GPU.0", "GPU.1"], "AUTO:GPU", False),
+        ("AUTO:GPU.1,CPU", ["CPU", "GPU.0", "GPU.1"], "GPU.1", False),
     ],
 )
-def test_openvino_device_resolution(monkeypatch, spec, devices, target, fell_back):
+def test_openvino_device_resolution(monkeypatch, caplog, spec, devices, target, fell_back):
     env = _install_fake_ort(monkeypatch)
     probe_result = ort_runtime.OpenVinoProbeResult(tuple((device, device) for device in devices))
     monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: probe_result)
-    session, provider = create_onnx_session(
-        "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
-    )
+    with caplog.at_level("INFO", logger="keystone.ort_runtime"):
+        session, provider = create_onnx_session(
+            "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
+        )
+    compiling = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Compiling")]
+    assert compiling == ([] if target is None else [f"Compiling model.onnx with OpenVINO on {target}"])
     assert session.requested_provider == f"{OPENVINO_EP}({spec})"
     assert session.fell_back == fell_back
     assert bool(session.fallback_reason) == fell_back
@@ -690,7 +708,7 @@ def test_openvino_ort_runtime_cpu_switch_is_reported(monkeypatch, require_finite
             np.testing.assert_equal(session.run(None, {})[0], [value])
     report = ort_runtime.inference_health()[session.label]
     assert report["provider"] == CPU_EP and report["fellBack"]
-    assert report["requestedProvider"] == provider
+    assert report["requestedProvider"] == f"{OPENVINO_EP}(AUTO:GPU,CPU)"
     assert "switched to CPU during inference" in report["fallbackReason"]
     assert report["failures"] == (2 if fails else 0)
     assert len(env.calls) == 1
@@ -902,7 +920,7 @@ def test_clip_embedder_openvino_device_clears_after_runtime_cpu_fallback(monkeyp
 @pytest.mark.parametrize(
     ("mode", "ep", "expected"),
     [
-        ("auto", OPENVINO_EP, "OpenVINOExecutionProvider(AUTO:GPU,CPU)"),
+        ("auto", OPENVINO_EP, "OpenVINOExecutionProvider(AUTO:GPU)"),
         ("cuda", CUDA_EP, CUDA_EP),
         ("migraphx", MIGRAPHX_EP, MIGRAPHX_EP),
     ],
@@ -975,7 +993,7 @@ async def test_clip_embedder_provider_status_and_unload(
     await emb.prepare()
     st = emb.status()
     assert st["provider"] == expected
-    assert st["openvinoDevice"] == ("AUTO:GPU,CPU" if ep == OPENVINO_EP else None)
+    assert st["openvinoDevice"] == ("AUTO:GPU" if ep == OPENVINO_EP else None)
     assert st["textProvider"] == "unloaded"
 
     vision_batches.clear()
@@ -1682,8 +1700,13 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
 
 
 @pytest.mark.parametrize("provider", [OPENVINO_EP, COREML_EP])
+@pytest.mark.parametrize("failure_mode", ["non_finite", "exception"])
 def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, provider: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    provider: str,
+    failure_mode: str,
 ) -> None:
     import numpy as np
 
@@ -1702,10 +1725,14 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
             return [_FakeInput(self._name)]
 
         def run(self, _out: Any, _feed: dict[str, Any]) -> list[np.ndarray]:
+            if not self._finite and failure_mode == "exception":
+                raise RuntimeError("device sanity check crashed")
             val = 1.0 if self._finite else float("nan")
             return [np.full((1, 768), val, dtype=np.float32)]
 
     calls: list[tuple[str, bool]] = []
+    failed_refs: dict[str, tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]]] = {}
+    released_before_cpu: dict[str, tuple[bool, bool]] = {}
 
     def fake_create(
         _path: Any,
@@ -1719,6 +1746,9 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         label: str = "",
     ) -> tuple[ort_runtime.GuardedSession, str]:
         calls.append((label, allow_openvino))
+        if not allow_openvino and label in failed_refs:
+            guarded_ref, raw_ref = failed_refs[label]
+            released_before_cpu[label] = (guarded_ref() is None, raw_ref() is None)
         in_name = "pixel_values" if "vision" in label else "input_ids"
         active = provider if allow_openvino else CPU_EP
         session = _FakeSess(in_name, finite=not allow_openvino)
@@ -1728,11 +1758,15 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
             def unexpected_runtime_fallback():
                 pytest.fail("Startup should use the CLIP probe fallback")
 
-            return ort_runtime.GuardedSession(
+            guarded = ort_runtime.GuardedSession(
                 session, label=label, provider=active, openvino_require_finite=True,
                 cpu_fallback=unexpected_runtime_fallback,
-            ), active
-        return ort_runtime.guard_session(session, label=label, provider=active), active
+            )
+        else:
+            guarded = ort_runtime.guard_session(session, label=label, provider=active)
+        if allow_openvino:
+            failed_refs[label] = (weakref.ref(guarded), weakref.ref(session))
+        return guarded, active
 
     class _FakeTokenizer:
         def no_padding(self) -> None:
@@ -1771,13 +1805,24 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         ("clip:text", True),
         ("clip:text", False),
     ]
+    assert released_before_cpu == {
+        "clip:vision": (True, True),
+        "clip:text": (True, True),
+    }
     assert emb.active_provider == "CPUExecutionProvider"
     assert emb.text_active_provider == "CPUExecutionProvider"
     assert emb._openvino_device is None
-    assert "produced non-finite output" in caplog.text
     assert emb._vision_sess.fell_back and emb._text_sess.fell_back
-    assert emb._vision_sess.fallback_reason == "CLIP sanity check produced non-finite output."
+    expected_reason = (
+        "CLIP sanity check produced non-finite output."
+        if failure_mode == "non_finite"
+        else "CLIP sanity check failed: device sanity check crashed"
+    )
+    assert emb._vision_sess.fallback_reason == expected_reason
     assert emb._vision_sess.requested_provider == provider
+    assert (
+        "produced non-finite output" if failure_mode == "non_finite" else "sanity check failed"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize(

@@ -56,8 +56,13 @@ aiport:
   detector_threads: 2
   detect_fps: 1.0
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
+  camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
+  # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
+  motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
+  motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
+  motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # People and animals that have moved can pause for twice this long
   # Optional: keep an event open after everything leaves view, for a return in the same colors at the
@@ -182,7 +187,7 @@ acceleration:
   enabled: true                     # Set false for CPU inference and software video decode
   provider: auto                    # auto | cpu | openvino | coreml | cuda | migraphx (CUDA and MIGraphX require an explicit selection)
   cpu_models: []                    # Optional model labels from /api/status inference, e.g. ["face:w600k_r50"]
-  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (use GPU directly on Intel xe GPUs with OpenVINO 2025.4)
+  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
   openvino_gpu_large_allocations: true  # Sets GPU_ENABLE_LARGE_ALLOCATIONS=YES to avoid Intel xe CCS CAT errors from NEO USM pooling
@@ -240,11 +245,11 @@ embeddings:
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 
-# Find Anything query language. Set language: nl, de or fr and translation.enabled: true for offline
-# Dutch, German or French.
+# Find Anything query language. Set language: nl, de, fr or ru and translation.enabled: true for
+# offline Dutch, German, French or Russian.
 search:
-  language: en                # en | nl | de | fr | auto
-  auto_default_language: en   # en | nl | de | fr, used when auto has no clear match
+  language: en                # en | nl | de | fr | ru | auto
+  auto_default_language: en   # en | nl | de | fr | ru, used when auto has no clear match
   translation:
     enabled: false
     backend: dictionary       # none | dictionary | ollama
@@ -313,6 +318,7 @@ stt:
   threads: 2
   # base_url: http://gpu-box:8000/v1        # openai backend (speaches, whisper.cpp server, OpenAI…)
   # api_key: ""
+  window_seconds: 0                 # openai only: 0 uses native timestamps, 1–30 uses voiced windows
   timeout_seconds: 90
   max_audio_seconds: 120
 
@@ -343,6 +349,12 @@ lpr:
                                     # A plate the OCR assigns to a country only uses that country's format.
                                     # With no clear country, every listed format applies, but a fix then
                                     # needs support from other reads or beam alternatives.
+  reader: local                     # local | openai (AI Key only; local OCR still runs)
+  openai_base_url: https://api.openai.com/v1
+  openai_model: ""                  # Vision model, required when the OpenAI reader is enabled
+  openai_api_key: ""                # Or set KEYSTONE_LPR_OPENAI_API_KEY
+  openai_max_crops: 3               # Crops per plate per eligible AI Key event
+  openai_timeout_seconds: 20.0      # Timeout per request
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags

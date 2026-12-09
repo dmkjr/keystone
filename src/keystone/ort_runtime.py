@@ -815,30 +815,33 @@ def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
         return None, f"{probe.error}. Avoiding OpenVINO in-process."
     if device.upper() in {"CPU", "AUTO:CPU"}:
         return "CPU", None
-    devices = probe.devices
-    if devices is None:
-        return device, None
-    available = {device_id.upper() for device_id, _ in devices}
-    available |= {device_id.split(".", 1)[0] for device_id in available}
     mode, sep, targets = device.upper().partition(":")
     if mode == "AUTO" and not sep:
-        if available.intersection({"GPU", "NPU"}):
-            return device, None
-        targets = "CPU"
+        targets = "GPU,NPU"
     elif not sep:
         targets = mode
-    requested = [target.strip() for target in targets.split(",")]
-    matched = [target for target in requested if target.split("_", 1)[0] in available]
-    if matched and any(target != "CPU" for target in matched):
-        if mode == "AUTO":
-            if len(matched) == 1:
+    # AUTO never gets CPU: with CPU listed, OpenVINO also compiles on its CPU plugin (to start
+    # before the GPU is ready, or after a failed GPU compile), which needs about 5 GB instead of
+    # 0.6 GB for int8 CLIP ViT-L/14 (#235). ONNX Runtime's CPU provider is the fallback, and
+    # openvino_device: CPU still requests the CPU plugin explicitly.
+    accelerators = [target.strip() for target in targets.split(",") if target.strip() != "CPU"]
+    devices = probe.devices
+    if devices is None:
+        return (f"AUTO:{','.join(accelerators)}" if mode == "AUTO" else device), None
+    available = {device_id.upper() for device_id, _ in devices}
+    available |= {device_id.split(".", 1)[0] for device_id in available}
+    matched = [target for target in accelerators if target.split("_", 1)[0] in available]
+    if matched:
+        if mode != "AUTO":
+            return device, None
+        if len(matched) == 1:
+            # A bare GPU means GPU.0, so keep AUTO when it matches several devices: AUTO
+            # prefers a discrete GPU over the integrated one.
+            family = matched[0].split("_", 1)[0]
+            count = sum(device_id.upper().split(".", 1)[0] == family for device_id, _ in devices)
+            if count < 2:
                 return matched[0], None
-            if len(matched) != len(requested):
-                return f"AUTO:{','.join(matched)}", None
-        return device, None
-    # Without an accelerator, use ONNX Runtime's CPU provider. OpenVINO's CPU plugin needs
-    # several times the memory (about 5 GB instead of 0.6 GB for int8 CLIP ViT-L/14, #235);
-    # openvino_device: CPU still requests it explicitly.
+        return f"AUTO:{','.join(matched)}", None
     visible = ", ".join(device_id for device_id, _ in devices) or "no devices"
     return None, f"OpenVINO found {visible} and no accelerator matching {device}."
 
@@ -1099,6 +1102,8 @@ def create_onnx_session(
             LOG.warning("%s for %s: %s Using CPU.", OPENVINO_EP, tag, fallback_reason)
 
     if resolved_device is not None:
+        # Before the compile, so a host that runs out of memory still logs the backend.
+        LOG.info("Compiling %s with OpenVINO on %s", tag, resolved_device)
         ov_opts = build_openvino_provider_options(
             device=resolved_device,
             cache_dir=cache_dir,
@@ -1138,6 +1143,7 @@ def create_onnx_session(
                     "(device=%s); retrying OpenVINO without load_config",
                     session_provider_label(sess), tag, resolved_device,
                 )
+                del sess
                 continue
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
             if active == CPU_EP:

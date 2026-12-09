@@ -76,7 +76,7 @@ _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 
 # embeddings.quantization -> ONNX filename suffix in the Xenova/clip-vit-large-patch14 repo.
-# Benchmarked on onnxruntime CPUExecutionProvider (see README "Resource tuning"):
+# Benchmarked on onnxruntime CPUExecutionProvider (see https://keystone.armstr.ng/docs/hardware/sizing/#low-memory-tuning):
 #   fp32  - reference weights (vision 1160 MB + text 472 MB on disk)
 #   fp16  - numerically ~identical, but the CPU EP upcasts it: MORE RAM and slower than fp32;
 #           only worth it on a GPU execution provider
@@ -426,8 +426,13 @@ class ClipOnnxEmbedder:
             reason = "CLIP sanity check produced non-finite output."
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
-            reason = f"CLIP sanity check failed: {exc}"
-            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
+            error = str(exc)
+            reason = f"CLIP sanity check failed: {error}"
+            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, error)
+        requested_provider = sess.requested_provider or provider
+        # Release the failed accelerated session before allocating the CPU replacement so
+        # both copies of the model aren't resident at once on memory-constrained hosts.
+        del sess
         cpu, active = create_onnx_session(
             path,
             threads=self.config.threads,
@@ -435,7 +440,7 @@ class ClipOnnxEmbedder:
             allow_openvino=False,
             label=f"clip:{encoder}",
         )
-        cpu.record_cpu_fallback(sess.requested_provider or provider, reason)
+        cpu.record_cpu_fallback(requested_provider, reason)
         return cpu, active
 
     def _load_vision_session(self) -> GuardedSession:

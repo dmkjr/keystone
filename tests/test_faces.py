@@ -1356,3 +1356,42 @@ def test_confirming_the_scale_is_a_cached_per_session_decision():
     # A second confirmation of the same session answers from the cached decision.
     face_mod._confirm_input_scale(session, "raw")
     assert len(calls) == after_first, "the probe re-ran for an already-confirmed session"
+
+
+def test_a_stale_scale_entry_is_re_probed_not_raised():
+    """A cache entry left by a different declaration must not break the next load.
+
+    The consult flagged the mismatch raise as unreachable in production, and it is: one
+    session per embedder, declared scale read from the same spec. But the failure mode is
+    still wrong-shaped -- a stale entry would surface as a confusing "confirmed X for a
+    session declared Y" error and cost the whole recognizer, where re-measuring costs one
+    probe. Re-probe instead.
+    """
+
+    class _Session:
+        def __init__(self):
+            self.runs = 0
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            self.runs += 1
+            blob = next(iter(feed.values()))
+            if blob.max() > 1.5:
+                # Spread inputs apart under the raw scale, as a self-normalizing graph does.
+                img = (np.indices((112, 112)).sum(-1) % 256).astype(np.float32)
+                return [(img.reshape(-1)[:, None] % 7).astype(np.float32)]
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    session = _Session()
+    face_mod._SCALE_DECISIONS.pop(session, None)
+    # Earn a "raw" entry...
+    assert face_mod._confirm_input_scale(session, "raw") == "raw"
+    # ...then ask about the same session under a different declaration. It must re-measure
+    # rather than raise, and the new answer must win.
+    assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    assert face_mod._SCALE_DECISIONS[session] == ("normalized", "normalized")

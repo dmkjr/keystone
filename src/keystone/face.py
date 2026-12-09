@@ -1062,9 +1062,12 @@ def _confirm_input_scale(session: Any, declared: str) -> str:
         confirmed, scale = cached
         if confirmed == declared:
             return scale
-        raise ValueError(
-            f"face input-scale probe confirmed {scale!r} for a session declared {declared!r}"
-        )
+        # A different declaration for the same session object. Nothing in production does
+        # this -- one session per embedder, declared scale read from the same spec -- so a
+        # hit here means a stale entry outlived the model that earned it. Re-probe rather
+        # than raise: the declaration is the caller's stated intent, and re-measuring costs
+        # one probe where refusing costs the whole recognizer.
+        _SCALE_DECISIONS.pop(session, None)
 
     try:
         spreads = _probe_spreads(session)

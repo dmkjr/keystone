@@ -35,11 +35,54 @@ def detect_local_ip(target_host: str = "192.168.1.1") -> str:
         return "127.0.0.1"
 
 
+# IEEE-registered Ubiquiti OUI prefixes accepted by UniFi Protect 7.4.118+
+# for AI Key (aiprocessor) and AI Port (aiport) devices.
+UBIQUITI_MAC_PREFIXES: frozenset[str] = frozenset(
+    {
+        "00156D", "002722", "0418D6", "0CEA14", "18E829", "1C0B8B", "1C6A1B", "245A4C",
+        "24A43C", "28704E", "2CE5BD", "44D9E7", "58D61F", "602232", "682E3C", "687251",
+        "68D79A", "6C63F8", "70A741", "7483C2", "74ACB9", "74F92C", "74FA29", "784558",
+        "788A20", "802AA8", "847848", "8C3066", "8CEDE1", "9041B2", "942A6F", "9C05D6",
+        "A4F8FF", "A89C6C", "AC8BA9", "B4FBE4", "CC35D9", "D021F9", "D489C1", "D8B370",
+        "D8C262", "DC9FDB", "E063DA", "E43883", "F09FC2", "F492BF", "F4E2C6", "FCECDA",
+    }
+)
+_UBIQUITI_MAC_PREFIX_LIST: tuple[str, ...] = tuple(sorted(UBIQUITI_MAC_PREFIXES))
+
+
+def is_ubiquiti_mac(mac: str) -> bool:
+    """Return True if ``mac`` (or its factory equivalent without bit 0x02) has a Ubiquiti OUI."""
+    try:
+        normalized = normalize_mac(mac)
+    except ValueError:
+        return False
+    factory_first = int(normalized[:2], 16) & ~0x02
+    return f"{factory_first:02X}{normalized[2:6]}" in UBIQUITI_MAC_PREFIXES
+
+
+def non_ubiquiti_mac_hint(
+    mac: str, *, configured_mac: str, config_key: str, target: str
+) -> str:
+    """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
+    if is_ubiquiti_mac(mac):
+        return ""
+    reset_cmd = f"keystone reset-adoption --target {target} --yes"
+    if configured_mac:
+        return (
+            f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
+            f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
+            "then restart Keystone to re-adopt in Protect"
+        )
+    return (
+        f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
+    )
+
+
 def generate_unicast_mac() -> str:
-    """Generate a locally administered unicast MAC (12 uppercase hex chars, no separators)."""
-    raw = bytearray(secrets.token_bytes(6))
-    raw[0] = (raw[0] | 0x02) & 0xFE  # locally administered, unicast
-    return raw.hex().upper()
+    """Generate a unicast MAC with a Ubiquiti OUI prefix (12 uppercase hex chars, no separators)."""
+    prefix = secrets.choice(_UBIQUITI_MAC_PREFIX_LIST)
+    return prefix + secrets.token_bytes(3).hex().upper()
 
 
 def normalize_mac(mac: str) -> str:
@@ -74,6 +117,8 @@ def normalize_console_host(raw: str) -> str:
 
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
+AIPORT_OBJECT_TYPES = ("person", "animal", "package", "vehicle", "licensePlate")
+DEFAULT_THUMBNAIL_PRIORITY = ("person", "animal", "package", "vehicle")
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
 # Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
@@ -535,6 +580,7 @@ class AiPortConfig:
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
+    thumbnail_priority: list[str] = field(default_factory=lambda: list(DEFAULT_THUMBNAIL_PRIORITY))
     stationary_timeout_seconds: float = 12.0
     # Speech detection (Protect alrmSpeak / EventSmartAudio) via Silero VAD. Costs nothing until
     # Protect enables speech detection for an audio-capable camera (enableAlrmSpeak=1).
@@ -957,6 +1003,21 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        raw_priority = self.aiport.thumbnail_priority
+        if isinstance(raw_priority, str):
+            raw_priority = _as_str_list(raw_priority)
+        valid_types = ", ".join(AIPORT_OBJECT_TYPES)
+        if not isinstance(raw_priority, list):
+            raise ValueError(f"aiport.thumbnail_priority must be a list of object types: {valid_types}")
+        types_by_name = {kind.lower(): kind for kind in AIPORT_OBJECT_TYPES}
+        thumbnail_priority: list[str] = []
+        for item in raw_priority:
+            canonical = types_by_name.get(item.strip().lower()) if isinstance(item, str) else None
+            if canonical is None:
+                raise ValueError(f"aiport.thumbnail_priority entries must be one of {valid_types} (got {item!r})")
+            if canonical not in thumbnail_priority:
+                thumbnail_priority.append(canonical)
+        self.aiport.thumbnail_priority = thumbnail_priority
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1768,6 +1829,7 @@ def load_config(
         ("AIPORT_RESTREAM_TLS", cfg.aiport, "restream_tls", _as_bool),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
+        ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),

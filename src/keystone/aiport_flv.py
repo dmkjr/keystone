@@ -71,6 +71,12 @@ _FLV_TAG_HEADER = struct.Struct(">B3s3sB3s")
 _FLV_AUDIO = 0x08
 _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
+_FLV_SCRIPT_CLOCKRATE = 1000
+_FLV_VIDEO_CLOCKRATE = 90_000
+_FLV_AUDIO_CLOCKRATE = 48_000
+_FLV_AUDIO_TICKS_PER_MS = _FLV_AUDIO_CLOCKRATE // _FLV_SCRIPT_CLOCKRATE
+_FLV_CLOCKRATES = {_FLV_VIDEO: _FLV_VIDEO_CLOCKRATE, _FLV_AUDIO: _FLV_AUDIO_CLOCKRATE}
+_AAC_FRAME_SAMPLES = 1024
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
@@ -202,9 +208,38 @@ class _ClockProbeStartupError(Exception):
     """FFmpeg could not initialize its optional MP4 clock probe."""
 
 
-def build_extended_trailer(dts_ms: int, *, clockrate: int = 1000, cts: int = 0) -> bytes:
+class _VideoFormatChange(Exception):
+    """An in-band SPS changed the picture size; reconnect so Protect re-initializes the stream."""
+
+
+class _AacSampleClock:
+    """Recover the AAC sample cadence from FFmpeg's millisecond FLV timestamps."""
+
+    def __init__(self) -> None:
+        self.last_dts: int | None = None
+
+    def advance(self, timestamp_ms: int) -> int:
+        target = max(0, timestamp_ms) * _FLV_AUDIO_TICKS_PER_MS
+        if self.last_dts is not None:
+            expected = self.last_dts + _AAC_FRAME_SAMPLES
+            if abs(target - expected) <= _FLV_AUDIO_TICKS_PER_MS:
+                target = expected
+            elif self.last_dts - target <= _FLV_AUDIO_CLOCKRATE:
+                # Clamp minor backward jitter, but follow genuine timeline wraps (> 1 s).
+                target = max(self.last_dts, target)
+        self.last_dts = target
+        return target
+
+    def config_dts(self, timestamp_ms: int) -> int:
+        target = max(0, timestamp_ms) * _FLV_AUDIO_TICKS_PER_MS
+        if self.last_dts is not None and self.last_dts - target <= _FLV_AUDIO_CLOCKRATE:
+            return max(self.last_dts, target)
+        return target
+
+
+def build_extended_trailer(dts: int, *, clockrate: int = _FLV_SCRIPT_CLOCKRATE, cts: int = 0) -> bytes:
     """Build UniFi Protect extendedFlv 16-byte tag trailer (clockrate, cts, dts)."""
-    return _EXTENDED_TRAILER.pack(clockrate, cts, max(0, int(dts_ms)))
+    return _EXTENDED_TRAILER.pack(clockrate, cts, max(0, int(dts)))
 
 
 def build_flv_tag(
@@ -213,9 +248,12 @@ def build_flv_tag(
     timestamp_ms: int,
     *,
     extended: bool = True,
+    clockrate: int | None = None,
+    dts: int | None = None,
 ) -> bytes:
     """Wrap a payload into an FLV v1 (or Protect extendedFlv) tag."""
-    ts = max(0, int(timestamp_ms)) & 0xFFFFFFFF
+    timestamp_ms = max(0, int(timestamp_ms))
+    ts = timestamp_ms & 0xFFFFFFFF
     size = len(payload)
     header = bytes(
         [
@@ -234,7 +272,11 @@ def build_flv_tag(
     )
     prev_size = struct.pack(">I", 11 + size)
     if extended:
-        return header + payload + prev_size + build_extended_trailer(timestamp_ms)
+        if clockrate is None:
+            clockrate = _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE)
+        if dts is None:
+            dts = timestamp_ms * clockrate // _FLV_SCRIPT_CLOCKRATE
+        return header + payload + prev_size + build_extended_trailer(dts, clockrate=clockrate)
     return header + payload + prev_size
 
 
@@ -330,6 +372,140 @@ def _avc_nal_units(data: bytes, pos: int, end: int, length_size: int) -> Iterato
         pos = next_pos
 
 
+class _RbspReader:
+    """Bit reader over an H.264 RBSP with Exp-Golomb helpers."""
+
+    def __init__(self, rbsp: bytes) -> None:
+        self._data = rbsp
+        self._pos = 0
+
+    def bits(self, count: int) -> int:
+        value = 0
+        for _ in range(count):
+            byte = self._data[self._pos >> 3]
+            value = (value << 1) | ((byte >> (7 - (self._pos & 7))) & 1)
+            self._pos += 1
+        return value
+
+    def ue(self) -> int:
+        zeros = 0
+        while self.bits(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("Invalid Exp-Golomb code")
+        return (1 << zeros) - 1 + self.bits(zeros)
+
+    def se(self) -> int:
+        value = self.ue()
+        return (value + 1) // 2 if value & 1 else -(value // 2)
+
+
+def _nal_to_rbsp(nal: bytes) -> bytes:
+    """Remove emulation-prevention bytes (00 00 03) from a NAL unit payload."""
+    out = bytearray()
+    zeros = 0
+    for byte in nal:
+        if zeros >= 2 and byte == 0x03:
+            zeros = 0
+            continue
+        out.append(byte)
+        zeros = zeros + 1 if byte == 0 else 0
+    return bytes(out)
+
+
+def h264_sps_dimensions(sps: bytes) -> tuple[int, int] | None:
+    """Return the cropped (width, height) coded by an H.264 SPS NAL unit, or None if unparsable."""
+    if len(sps) < 4 or sps[0] & 0x1F != 7:
+        return None
+    try:
+        reader = _RbspReader(_nal_to_rbsp(sps[1:]))
+        profile_idc = reader.bits(8)
+        reader.bits(16)  # constraint flags + level_idc
+        reader.ue()  # seq_parameter_set_id
+        chroma_format_idc = 1
+        if profile_idc in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+            chroma_format_idc = reader.ue()
+            if chroma_format_idc > 3:
+                return None
+            if chroma_format_idc == 3:
+                reader.bits(1)  # separate_colour_plane_flag
+            reader.ue()  # bit_depth_luma_minus8
+            reader.ue()  # bit_depth_chroma_minus8
+            reader.bits(1)  # qpprime_y_zero_transform_bypass_flag
+            if reader.bits(1):  # seq_scaling_matrix_present_flag
+                for index in range(8 if chroma_format_idc != 3 else 12):
+                    if reader.bits(1):
+                        last = next_scale = 8
+                        for _ in range(16 if index < 6 else 64):
+                            if next_scale:
+                                next_scale = (last + reader.se() + 256) % 256
+                            last = next_scale or last
+        reader.ue()  # log2_max_frame_num_minus4
+        poc_type = reader.ue()
+        if poc_type == 0:
+            reader.ue()
+        elif poc_type == 1:
+            reader.bits(1)
+            reader.se()
+            reader.se()
+            ref_count = reader.ue()
+            if ref_count > 255:
+                return None
+            for _ in range(ref_count):
+                reader.se()
+        elif poc_type > 2:
+            return None
+        reader.ue()  # max_num_ref_frames
+        reader.bits(1)  # gaps_in_frame_num_value_allowed_flag
+        width_mbs = reader.ue() + 1
+        height_map_units = reader.ue() + 1
+        frame_mbs_only = reader.bits(1)
+        if not frame_mbs_only:
+            reader.bits(1)  # mb_adaptive_frame_field_flag
+        reader.bits(1)  # direct_8x8_inference_flag
+        width = width_mbs * 16
+        height = height_map_units * 16 * (2 - frame_mbs_only)
+        if reader.bits(1):  # frame_cropping_flag
+            left, right, top, bottom = reader.ue(), reader.ue(), reader.ue(), reader.ue()
+            crop_x = 1 if chroma_format_idc in (0, 3) else 2
+            crop_y = (1 if chroma_format_idc in (0, 2, 3) else 2) * (2 - frame_mbs_only)
+            width -= (left + right) * crop_x
+            height -= (top + bottom) * crop_y
+    except (IndexError, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def avc_sequence_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Return the picture size of the first SPS in an FLV AVC sequence header tag body."""
+    if len(data) < 14 or data[0] & 0x0F != _FLV_AVC_CODEC_TAG or data[1] != 0x00 or data[5] != 0x01:
+        return None
+    if data[10] & 0x1F < 1:
+        return None
+    sps_len = (data[11] << 8) | data[12]
+    if 13 + sps_len > len(data):
+        return None
+    return h264_sps_dimensions(data[13 : 13 + sps_len])
+
+
+def inband_sps_dimensions(data: bytes, *, nal_length_size: int = 4) -> tuple[int, int] | None:
+    """Return the picture size of an in-band SPS carried by an FLV AVC NALU tag body, if any."""
+    if (
+        len(data) < 5
+        or data[0] & 0x0F != _FLV_AVC_CODEC_TAG
+        or data[1] != 0x01
+        or nal_length_size not in (1, 2, 3, 4)
+    ):
+        return None
+    try:
+        for pos, nal_end, kind in _avc_nal_units(data, 5, len(data), nal_length_size):
+            if kind == 7:
+                return h264_sps_dimensions(data[pos + nal_length_size : nal_end])
+    except ValueError:
+        return None
+    return None
+
+
 def strip_avc_aux_nalus(data: bytes, *, nal_length_size: int = 4) -> bytes | None:
     """Remove SEI and AUD from an FLV AVC NALU payload for Protect live view.
 
@@ -390,8 +566,12 @@ MAX_SINK_WRITE_BUFFER = 2 * 1024 * 1024  # Drop a stalled sink before it can bac
 _SINK_INITIAL_BACKOFF_SECONDS = 0.5
 _SINK_MAX_BACKOFF_SECONDS = 15.0
 _SINK_STABLE_SECONDS = 5.0
+# Minimum time between relay restarts caused by a mid-stream picture-size change, so a source
+# whose size keeps changing (or whose new connection still starts with a stale SPS) cannot loop.
+_FORMAT_RESTART_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
+_VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
 
@@ -850,6 +1030,7 @@ class FlvStreamRelay:
         )
         self._audio_header_failures = 0
         self._next_audio_retry_mono = 0.0
+        self._last_format_restart_mono: float | None = None
         self.client_ssl_context = client_ssl_context
         self.expected_fingerprint = (
             normalize_fingerprint(expected_fingerprint) if expected_fingerprint else None
@@ -1356,6 +1537,18 @@ class FlvStreamRelay:
                 delay = 0.0  # Reconnect without the probe during its cooldown.
             except _TranscodeSwitch:
                 delay = 0.0
+            except _VideoFormatChange as exc:
+                if self._stopped:
+                    break
+                LOG.info(
+                    "FLV relay for %s (%s): %s; reconnecting so Protect re-initializes live view",
+                    self.device_id,
+                    self.stream_name or ",".join(self._sinks),
+                    exc,
+                )
+                delay = 0.0
+                backoff = 1.0
+                self._consecutive_failures = 0
             except _AudioHeaderError as exc:
                 if self._stopped:
                     break
@@ -1539,6 +1732,7 @@ class FlvStreamRelay:
         gop_tags: list[tuple[int, bytes]],
         ts_ms: int,
         now_mono: float,
+        last_audio_dts: int | None = None,
     ) -> bool:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
         wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
@@ -1555,7 +1749,22 @@ class FlvStreamRelay:
             build_flv_tag(_FLV_VIDEO, cached_avc_seq, bootstrap_ts),
         ]
         if cached_aac_seq is not None:
-            chunks.append(build_flv_tag(_FLV_AUDIO, cached_aac_seq, bootstrap_ts))
+            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window.
+            default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
+            candidate_dts = next(
+                (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
+                 for _, wire in gop_tags if wire[0] == _FLV_AUDIO),
+                last_audio_dts,
+            )
+            bootstrap_audio_dts = (
+                candidate_dts
+                if candidate_dts is not None
+                and abs(candidate_dts - default_audio_dts) <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                else default_audio_dts
+            )
+            chunks.append(build_flv_tag(
+                _FLV_AUDIO, cached_aac_seq, bootstrap_audio_dts // _FLV_AUDIO_TICKS_PER_MS, dts=bootstrap_audio_dts,
+            ))
         chunks.append(build_clock_sync_tag(bootstrap_ts, bootstrap_wall_ms))
         for _tag_ts, tag_wire in gop_tags:
             chunks.append(tag_wire)
@@ -1626,7 +1835,9 @@ class FlvStreamRelay:
         ])
         self._stream_has_audio = self._should_transcode_audio()
         if self._stream_has_audio:
-            args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
+            args.extend([
+                "-map", "0:a:0?", "-c:a", "aac", "-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k",
+            ])
         else:
             args.append("-an")
         args.extend(
@@ -1760,12 +1971,15 @@ class FlvStreamRelay:
             cached_metadata: bytes | None = None
             cached_avc_seq: bytes | None = None
             cached_aac_seq: bytes | None = None
+            audio_clock = _AacSampleClock()
+            sequence_dims: tuple[int, int] | None = None
             avc_nal_length_size = 4
             logged_nal_strip = False
             gop_tags: list[tuple[int, bytes]] = []
             gop_bytes = 0
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
+            last_video_mono = time.monotonic()
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
@@ -1784,6 +1998,11 @@ class FlvStreamRelay:
                 )
                 data = body_and_prev[:-4]
 
+                if tag_type == _FLV_VIDEO:
+                    last_video_mono = time.monotonic()
+                elif self._stream_established and time.monotonic() - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
+                    raise TimeoutError(f"no video for {_VIDEO_STALL_TIMEOUT_SECONDS:.0f}s while audio continues")
+
                 if tag_type == _FLV_SCRIPT:
                     cached_metadata = data
                     for sink in list(self._sinks.values()):
@@ -1798,6 +2017,7 @@ class FlvStreamRelay:
                     if data_size >= 10 and data[5] == 0x01:
                         avc_nal_length_size = (data[9] & 0x03) + 1
                     cached_avc_seq = normalize_avc_sequence_header(data)
+                    sequence_dims = avc_sequence_dimensions(cached_avc_seq)
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
@@ -1823,9 +2043,8 @@ class FlvStreamRelay:
                 ):
                     cached_aac_seq = data
                     self._aac_sequence = data
-                    std_seq = build_flv_tag(_FLV_AUDIO, cached_aac_seq, ts_ms, extended=False)
-                    seq_wire = std_seq + build_extended_trailer(ts_ms)
-                    self._publish_local(tag_type, std_seq, ts_ms)
+                    seq_wire = build_flv_tag(_FLV_AUDIO, cached_aac_seq, ts_ms, dts=audio_clock.config_dts(ts_ms))
+                    self._publish_local(tag_type, seq_wire[:-_EXTENDED_TRAILER.size], ts_ms)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
                             self._write_to_sink(sink, seq_wire)
@@ -1846,8 +2065,24 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
+                if is_keyframe and sequence_dims is not None:
+                    # Protect initializes live view from the sequence header sent at connect and
+                    # ignores later in-band SPS changes. Sources that ramp resolution at startup
+                    # (e.g. Nest WebRTC through Scrypted, 640x360 -> 1920x1080) would otherwise
+                    # leave live view failing until the next reconnect, while recording continues.
+                    inband_dims = inband_sps_dimensions(data, nal_length_size=avc_nal_length_size)
+                    if inband_dims is not None and inband_dims != sequence_dims:
+                        last = self._last_format_restart_mono
+                        if last is None or now_mono - last >= _FORMAT_RESTART_MIN_INTERVAL_SECONDS:
+                            self._last_format_restart_mono = now_mono
+                            raise _VideoFormatChange(
+                                "video size changed from {}x{} to {}x{}".format(*sequence_dims, *inband_dims)
+                            )
                 std_wire = tag_hdr + body_and_prev
-                raw_wire = std_wire + build_extended_trailer(ts_ms)
+                clockrate = _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE)
+                dts = (audio_clock.advance(ts_ms) if tag_type == _FLV_AUDIO
+                       else ts_ms * clockrate // _FLV_SCRIPT_CLOCKRATE)
+                raw_wire = std_wire + build_extended_trailer(dts, clockrate=clockrate)
                 if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
                         and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
                     self.motion_video.append(self._avc_sequence, raw_wire, is_keyframe, ts_ms, int(now_mono * 1000))
@@ -1920,6 +2155,7 @@ class FlvStreamRelay:
                             gop_tags=gop_tags[:-1],
                             ts_ms=ts_ms,
                             now_mono=now_mono,
+                            last_audio_dts=audio_clock.last_dts,
                         )
                         if not ok:
                             continue

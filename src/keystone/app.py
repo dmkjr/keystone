@@ -576,13 +576,13 @@ class KeystoneRuntime:
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
             )
-            self._web_runner = web.AppRunner(ui_app, access_log=None)
-            await self._web_runner.setup()
             # Site topology writes require a loopback peer or TLS, so a dashboard
             # reached from another host needs TLS to administer sites at all.
             # Build the certificate independently of `ai_key`: an AI-Port-only
             # deployment has no AI Key but still serves a dashboard, and silently
             # falling back to plain HTTP would disable site admin without a word.
+            # Done before AppRunner.setup() so a failure (e.g. an unwritable state
+            # dir) cannot leave a runner set up but never started.
             web_ssl = None
             if self.config.web.use_tls:
                 # Same MAC source as the device identity reported at /api/info:
@@ -592,6 +592,8 @@ class KeystoneRuntime:
                     self.config.state_dir, cert_mac, self.config.device.advertise_ip
                 )
                 web_ssl = build_server_ssl_context(web_cert, web_key)
+            self._web_runner = web.AppRunner(ui_app, access_log=None)
+            await self._web_runner.setup()
             ui_site = web.TCPSite(
                 self._web_runner,
                 host=self.config.web.bind_host,

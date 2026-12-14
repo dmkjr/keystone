@@ -379,3 +379,11 @@ web:
                                     # Requires a loopback bind_host (127.0.0.1/::1/localhost): binding to the LAN over plain
                                     # HTTP would put the token on the network, so startup refuses that combination.
                                     # PUT additionally requires a loopback connection or TLS. Empty disables site editing.
+  use_tls: false                    # Serve the dashboard over TLS with the device certificate. Site topology writes require
+                                    # a loopback peer or TLS, so a dashboard administered from another host (an RMM server,
+                                    # a tablet) needs this to edit sites at all; it also lifts the admin_token loopback
+                                    # requirement above, because the token no longer crosses the network in the clear.
+                                    # WARNING: that certificate is SELF-SIGNED and generated for the device MAC. Browsers
+                                    # will warn, and clicking through hands the admin_token to anyone on the path. Verify
+                                    # the fingerprint against the host before entering a token, or put Keystone behind a
+                                    # CA-signed reverse proxy instead.

@@ -451,6 +451,12 @@ class WebConfig:
     # Deliberately NOT controller.api_key: that is the Protect Integration API key,
     # which the browser must send over plain HTTP and which joined sites receive.
     admin_token: str = field(default="", repr=False)
+    # Serve the dashboard over TLS using the device certificate. Site topology
+    # writes require a loopback peer or TLS, so a dashboard reached from another
+    # host (an RMM server, a tablet) needs this to administer sites at all.
+    # Off by default: the dashboard is normally read from the local LAN, and
+    # turning it on changes the scheme every bookmark and poll uses.
+    use_tls: bool = False
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -755,7 +761,11 @@ class Config:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
             raise ValueError(f"web.allowed_clients: {exc}") from exc
-        if self.web.admin_token and not _is_loopback_bind(self.web.bind_host):
+        if (
+            self.web.admin_token
+            and not _is_loopback_bind(self.web.bind_host)
+            and not self.web.use_tls
+        ):
             # The browser sends this token over plain HTTP, so a non-loopback bind would
             # put it on the network. Drop the token rather than the service: refusing to
             # start would take down every deployment that binds off-loopback on purpose
@@ -1852,6 +1862,7 @@ def load_config(
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
         ("WEB_ADMIN_TOKEN", cfg.web, "admin_token", str),
+        ("WEB_USE_TLS", cfg.web, "use_tls", _as_bool),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.15
+
+Adds `web.use_tls` so the dashboard can be served over TLS with the device certificate.
+
+- **Dashboard over TLS:** Set `web.use_tls: true` to serve the dashboard over HTTPS with the device certificate, so site topology writes (which require a loopback peer or TLS) and `web.admin_token` work from another host such as an RMM server or tablet. The certificate is built independently of `ai_key`, so an AI-Port-only deployment no longer silently falls back to plain HTTP, and before the runner is set up so a certificate failure cannot leave a dangling runner. The certificate is self-signed: verify it before entering an admin token. Off by default.
+- **Captain commits:** captain-fix: merge upstream/main (worker.py import union); merge feat/multi-site-routing.
+
 ## 0.1.14
 
 Restores compatibility with UniFi Protect 7.4.118+, improves AI Port live stream timing, mid-stream resolution changes, Intel VA-API decoding, face scans, thumbnail ranking, and animal false-positive filtering, and adds event frame caching and richer webhook/MQTT notifications.

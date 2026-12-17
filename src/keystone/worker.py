@@ -38,11 +38,43 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
+from keystone_perception.crops import CaptionEvidence, TrackObservation, select_caption_evidence
+from keystone_perception.pipeline import result_from_vision
+from keystone_perception.taxonomy import (
+    DELIVERY_TOKENS,
+    EXTENDED_CARRIER_BRANDS,
+    OBJECT_FILTER_WORDS,
+    VEHICLE_MAKE_ALIASES,
+    VEHICLE_TYPE_WORDS,
+    WILDLIFE_SPECIES,
+    singular_candidates,
+)
+from keystone_perception.text_utils import (
+    compile_names_pattern,
+    contains_token_sequence,
+    fold_accents,
+    name_mentioned,
+    redact_names,
+    tokenize_words,
+)
+from keystone_perception.types import BoundingBox
+from keystone_perception.vlm import SUBJECT_TYPES, VisionResult
+from keystone_perception.wildlife import (
+    EMPTY_SCENE_PHRASES,
+    WildlifeClassifier,
+    WildlifeResult,
+    assess_animal_detail,
+    consolidate_wildlife_crops,
+    reconcile_wildlife_with_vlm,
+    with_detected_animals,
+)
 from PIL import Image, ImageColor
 
+from .animal_reid import AnimalShadow, Detection, Region
 from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
     Config,
+    lookup_camera_config,
     normalize_camera_id,
     normalize_console_host,
 )
@@ -75,33 +107,8 @@ from .stt import (
     export_start_ms,
     extract_audio,
 )
-from .taxonomy import (
-    DELIVERY_TOKENS,
-    EXTENDED_CARRIER_BRANDS,
-    OBJECT_FILTER_WORDS,
-    VEHICLE_MAKE_ALIASES,
-    VEHICLE_TYPE_WORDS,
-    WILDLIFE_SPECIES,
-    singular_candidates,
-)
-from .text_utils import (
-    compile_names_pattern,
-    contains_token_sequence,
-    fold_accents,
-    name_mentioned,
-    redact_names,
-    tokenize_words,
-)
 from .tls import PinnedTCPConnector, load_or_pin_fingerprint
-from .vlm import DETAIL_PADDING, DETAIL_SIZE, SUBJECT_TYPES, VisionClient, VisionResult
-from .wildlife import (
-    EMPTY_SCENE_PHRASES,
-    WildlifeClassifier,
-    WildlifeResult,
-    assess_animal_detail,
-    consolidate_wildlife_crops,
-    reconcile_wildlife_with_vlm,
-)
+from .vlm import VisionClient
 
 if TYPE_CHECKING:
     from .aiport_detector import YoloxDetector
@@ -1010,53 +1017,19 @@ def _meta_object_kind(source: str, kind: str | None) -> str:
     return (kind or "").strip().lower() or _DEFAULT_META_KINDS.get(source, "")
 
 
-@dataclass(slots=True)
-class CaptionEvidence:
-    details: dict[int, tuple[float, float, float, float]] = field(default_factory=dict)
-    single_subject: str | None = None
-    centers: dict[int, float] = field(default_factory=dict)
-
-    def position_hint(self, timestamps: Sequence[int]) -> str:
-        xs = [self.centers[ts] for ts in timestamps if ts in self.centers]
-        if len(xs) < 2:
-            return ""
-        # A single track supplies image coordinates, never an inferred arrival or departure.
-        hint = "These observations track one subject. Count others only if clearly visible together."
-        if max(xs) - min(xs) < 0.1:
-            return hint
-        if xs == sorted(xs) or xs == sorted(xs, reverse=True):
-            direction = "left to right" if xs[-1] > xs[0] else "right to left"
-            return f"{hint} The track moves {direction} on screen. Verify visually."
-        return hint
+def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
+    """Protect's detector boxes for the snapshot object types, as perception track observations."""
+    return [
+        TrackObservation(subject, tracker, ts, _pad_xywh_1000(coord, margin=0), confidence, coord[2] * coord[3])
+        for source in _INDEX_META_SOURCES
+        for tracker, ts, coord, kind, confidence in extract_meta_regions(body.get(source))
+        if (subject := _meta_object_kind(source, kind)) in _SNAPSHOT_TYPES
+    ]
 
 
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
-    """Pick up to two exact-time crops that add resolution. Never borrow a box from a nearby frame."""
-    best: dict[int, tuple[float, float, tuple[str, int], tuple[float, float, float, float]]] = {}
-    tracks: set[tuple[str, int]] = set()
-    for source in _INDEX_META_SOURCES:
-        for tracker, ts, coord, kind, confidence in extract_meta_regions(body.get(source)):
-            subject = _meta_object_kind(source, kind)
-            if subject not in _SNAPSHOT_TYPES:
-                continue
-            tracks.add((subject, tracker))
-            if ts not in timestamps:
-                continue
-            area = coord[2] * coord[3]
-            if ts not in best or (confidence, area) > best[ts][:2]:
-                best[ts] = (confidence, area, (subject, tracker), _pad_xywh_1000(coord, margin=0))
-    evidence = CaptionEvidence()
-    if best and len(tracks) == 1:
-        evidence.single_subject = next(iter(tracks))[0]
-        evidence.centers = {ts: (box[0] + box[2]) / 2 for ts, (_, _, _, box) in best.items()}
-    # Skip boxes whose padded extent already has at least as many pixels in the overview.
-    limit = min(DETAIL_SIZE, max_side) / (max(1, max_side) * DETAIL_PADDING)
-    small = [ts for ts, (_, _, _, (x, y, right, bottom)) in best.items() if max(right - x, bottom - y) < limit]
-    if small:
-        first = min(small)
-        last = max(small, key=lambda ts: (best[ts][2] != best[first][2], ts))
-        evidence.details = {ts: best[ts][3] for ts in (first, last)}
-    return evidence
+    """Pick up to two exact-time crops from Protect's detector metadata."""
+    return select_caption_evidence(_meta_observations(body), timestamps, max_side)
 
 
 def _log_index_metadata(
@@ -1661,6 +1634,8 @@ class WorkerService:
         self.event_clips = event_clips
         self.on_indexed_delivery = on_indexed_delivery
         self.wildlife = WildlifeClassifier(embedder, vocab)
+        animals = config.animal_reid
+        self.animal_reid = AnimalShadow(config) if animals.enabled is True or animals.shadow is True else None
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
@@ -1726,15 +1701,18 @@ class WorkerService:
         self._episode_seq = itertools.count(1)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
+    @asynccontextmanager
+    async def dashboard_vision_slot(self) -> AsyncIterator[None]:
+        """Share caption capacity and wake queued summaries when the request finishes."""
+        async with self._vlm_gate.caption("", ""):
+            yield
+
     def _lookup_camera_config(self, camera_id: str) -> Any:
-        cam = self.config.cameras.get(camera_id)
-        if cam is not None:
-            return cam
-        norm = normalize_camera_id(camera_id)
-        for key, entry in self.config.cameras.items():
-            if normalize_camera_id(key) == norm:
-                return entry
-        return None
+        return lookup_camera_config(self.config.cameras, camera_id)
+
+    def _camera_face_scan_rotations(self, camera_id: str) -> tuple[int, ...]:
+        cam = self._lookup_camera_config(camera_id)
+        return tuple(cam.face_scan_rotations) if cam and cam.face_scan_rotations else ()
 
     def _camera_label(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
@@ -2470,7 +2448,9 @@ class WorkerService:
             for ts in ordered[: max(1, self.config.faces.max_frames)]
         ]
         try:
-            return await self.faces.analyze_frames(frames)
+            return await self.faces.analyze_frames(
+                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Face recognition failed (event=%s): %s", body.get("event"), exc)
@@ -2530,12 +2510,17 @@ class WorkerService:
         )
         return payload, images
 
-    async def _scan_faces_images(self, images: list[bytes]) -> FaceEventResult | None:
+    async def _scan_faces_images(
+        self, images: list[bytes], camera_id: str = ""
+    ) -> FaceEventResult | None:
         if not self.faces_active or not images:
             return None
         assert self.faces is not None
         try:
-            return await self.faces.analyze_frames([(None, img, []) for img in images[:2]])
+            return await self.faces.analyze_frames(
+                [(None, img, []) for img in images[:2]],
+                rotations=self._camera_face_scan_rotations(camera_id),
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Face recognition failed: %s", exc)
@@ -2567,7 +2552,9 @@ class WorkerService:
                 regions = [box for _tr, box, _conf in veh_by_ts[nearest_ts][:4]]
             frames.append((ts, frame_cache[ts], regions))
         try:
-            return await self.faces.analyze_frames(frames)
+            return await self.faces.analyze_frames(
+                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Vehicle face check failed (event=%s): %s", body.get("event"), exc)
@@ -3254,6 +3241,8 @@ class WorkerService:
         self._session = None
         if self.lpr_reader is not None:
             await self.lpr_reader.close()
+        if self.animal_reid is not None:
+            await self.animal_reid.close()
 
     async def submit(self, envelope: dict[str, Any]) -> dict[str, Any]:
         """Admit a Protect control command into the bounded priority queue."""
@@ -3807,6 +3796,7 @@ class WorkerService:
         payload: dict[str, Any],
         images: list[tuple[str, bytes]] | None = None,
         extra_json_parts: dict[str, dict[str, Any]] | None = None,
+        original_description: str | None = None,
     ) -> None:
         """POST the multipart ``ram`` JSON (+ optional JSON parts such as ``face``) and JPEGs."""
         session = await self._session_for(_JOB_SITE.get())
@@ -3820,6 +3810,11 @@ class WorkerService:
         for attempt, delay in enumerate(retry_delays, start=1):
             if delay > 0:
                 await asyncio.sleep(delay)
+                # A review or permission may have changed. Retry only the original caption.
+                if original_description is not None:
+                    ram_bytes = json.dumps(
+                        payload | {"description": original_description}, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
             form = aiohttp.FormData()
             form.add_field(
                 "ram",
@@ -3892,7 +3887,9 @@ class WorkerService:
             LOG.info("Protect accepted late caption callback for event=%s", job.payload["event"])
         return True
 
-    async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
+    async def _post_json_callback(
+        self, url: str, payload: dict[str, Any], *, original_description: str | None = None,
+    ) -> None:
         session = await self._session_for(_JOB_SITE.get())
         headers = {
             **self._controller_headers(),
@@ -3904,6 +3901,8 @@ class WorkerService:
         for attempt, delay in enumerate(retry_delays, start=1):
             if delay > 0:
                 await asyncio.sleep(delay)
+                if original_description is not None:
+                    body = json.dumps({"description": original_description}, ensure_ascii=False).encode("utf-8")
             try:
                 async with session.post(
                     url, headers=headers, data=body, allow_redirects=False
@@ -4488,6 +4487,12 @@ class WorkerService:
                         scene_wildlife = await self._classify_animal(full_vec)
                 clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
 
+        animal_results = []
+        defer_animals = self.animal_reid and (self.animal_reid.cold or (snapshot_mode and not clip_backend))
+        if self.animal_reid and not defer_animals:
+            # A late clip can put a different frame at the requested time in frame_cache.
+            animal_results = self._shadow_animals(body, cached_frames | extra_frames)
+
         # Local face recognition on full-resolution frames: Protect's best person thumbnails
         # first (usually the clearest face), then the VLM motion frames.
         person_target_ts = [ts for _tr, ts, _r, kind in targets if kind == "person"]
@@ -4801,8 +4806,12 @@ class WorkerService:
                         vlm_result.animal_evidence, vlm_result.animals, vlm_result.subjects,
                         vlm_result.description if description_is_english else "", vlm_result.tags,
                         clip_wildlife.keys() | extra_wildlife_species.keys(),
+                        features=vlm_result.visible_features, basis=vlm_result.evidence_basis,
+                        supporting_frames=vlm_result.supporting_frames,
                     )
                     LOG.info("Animal detail review crops=%d outcome=%s", len(regions), outcome)
+                    if outcome == "absent":
+                        animal_results = []
                     if outcome in ("uncertain", "conflict", "absent"):
                         # Keep one consistent answer for captions, search, sightings and callbacks.
                         # CLIP fallback would otherwise put a rejected species back into the tags.
@@ -4826,10 +4835,9 @@ class WorkerService:
                     vlm_subjects=vlm_result.subjects,
                     description_is_english=description_is_english,
                 )
-                for species in reconciled_wildlife.append_species:
-                    vlm_result.description = (
-                        f"{vlm_result.description} Detected animal: {species}."
-                    ).strip()
+                vlm_result.description = with_detected_animals(
+                    vlm_result.description, reconciled_wildlife.append_species
+                )
 
                 self._record_sightings(
                     camera_id=camera_id,
@@ -4864,10 +4872,9 @@ class WorkerService:
                 has_animal_detection=has_animal_detection,
                 vocab=self.vocab,
             )
-            for species in reconciled_wildlife.append_species:
-                vlm_result.description = (
-                    f"{vlm_result.description} Detected animal: {species}."
-                ).strip()
+            vlm_result.description = with_detected_animals(
+                vlm_result.description, reconciled_wildlife.append_species
+            )
         self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
@@ -5079,13 +5086,9 @@ class WorkerService:
             )
         if self.frame_cache is not None:
             self._cache_event_frames(job, cached_frames | extra_frames)
-        if extra_parts:
-            callback = self._post_ram_callback(
-                job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts
-            )
-        else:
-            callback = self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
-        delivered = await self._deliver_event_caption(job, callback)
+        delivered = await self._deliver_event_caption(
+            job, self._post_caption(job, ram_payload, animal_results, snapshot_images, extra_parts)
+        )
         if delivered and indexed_objects and self.on_indexed_delivery is not None:
             self.on_indexed_delivery(time.monotonic())
         if LOG.isEnabledFor(logging.DEBUG):
@@ -5143,7 +5146,25 @@ class WorkerService:
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
-        if skip_reason is not None:
+        perception: dict[str, Any] | None = None
+        if skip_reason is None:
+            detail_ts = min(evidence.details.keys() & aligned.keys(), default=None)
+            perception = result_from_vision(
+                vlm_result,
+                tags=tag_names,
+                wildlife=wildlife_species,
+                clip_species=clip_wildlife.keys(),
+                detections=[
+                    BoundingBox(o.subject, *o.box, confidence=o.confidence, track_id=o.track_id)
+                    for o in _meta_observations(body) if o.timestamp_ms in aligned
+                ],
+                evidence_frame_id=str(detail_ts if detail_ts is not None else caption_ts[len(caption_ts) // 2]),
+                direction=evidence.direction(list(aligned)),
+                single_subject=evidence.single_subject,
+                timings_ms={"vision": infer_txt_ms, "total": total_ms},
+            ).to_dict()
+            event_record["perception"] = perception
+        else:
             event_record["captionSkipped"] = skip_reason
         await self._await_frame_write(job)
         self.recent_events.appendleft(event_record)
@@ -5166,7 +5187,71 @@ class WorkerService:
             identities=identity_dicts,
             event_timestamp_ms=event_start_ms or None,
             thumbnail_jpeg=mid_frame,
+            perception=perception,
         )
+
+        if defer_animals:
+            self._shadow_animals(body, cached_frames | extra_frames)
+
+    async def _post_caption(
+        self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],
+        images: list[tuple[str, bytes]] | None = None, extra_parts: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        options: dict[str, Any] = {}
+        if images is not None:
+            options["images"] = images
+        if extra_parts:
+            options["extra_json_parts"] = extra_parts
+        if results:
+            original = payload["description"]
+            text = await self._animal_description(job, original, results)
+            if text != original:
+                options["original_description"] = original
+                payload = payload | {"description": text}
+        await self._post_ram_callback(job.res_url, payload, **options)
+
+    async def _animal_description(self, job: _QueuedJob, text: str, results: list[Detection]) -> str:
+        body = job.payload
+        if self.animal_reid is None or body.get("postVLM") is not True:
+            return text
+        camera = body.get("camera")
+        event = body.get("event")
+        if not isinstance(camera, str) or not isinstance(event, str) or not self.config.vision.allows_camera(camera):
+            return text
+        allowed = self.config.vision.caption_object_types
+        if allowed and set(allowed).isdisjoint(event_detection_types(body)):
+            return text
+        return await self.animal_reid.description(
+            text, event, camera, job.deadline, results, without_vision=not self.vision.enabled
+        )
+
+    def _shadow_animals(self, body: dict, frames: dict[int, bytes]) -> list[Detection]:
+        """Use only already-decoded frames matching Protect's animal detections."""
+        if self.animal_reid is None or not self.animal_reid.store.integration.enabled:
+            return []
+        results = []
+        complete = True
+        try:
+            best: dict[int, tuple[float, int, Region]] = {}
+            for source in ("thumbnailMeta", "roiMeta"):
+                for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+                    if ts not in frames or _meta_object_kind(source, kind) != "animal":
+                        continue
+                    region = _pad_xywh_1000(coord)
+                    if region == (0, 0, 1, 1) or not _is_usable_context_region(region):
+                        continue
+                    if tracker not in best or conf > best[tracker][0]:
+                        best[tracker] = conf, ts, region
+            for tracker, (_, ts, region) in best.items():
+                result = self.animal_reid.submit(str(body["event"]), str(body["camera"]), tracker, ts, frames[ts], region)
+                if result is None:
+                    complete = False
+                else:
+                    results.append(result)
+            return results if complete else []
+        except Exception as exc:
+            LOG.warning("Animal shadow submission failed (%s)", type(exc).__name__)
+            return []
 
     async def _run_describe_image(self, job: _QueuedJob) -> None:
         started = time.monotonic()
@@ -5179,6 +5264,10 @@ class WorkerService:
             _log_index_metadata(job, start_ms, end_ms)
             LOG.debug("describeImage indexing event=%s cam=%s selected=[] (caption only)", event_id, camera_id)
         img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+        ts = body.get("keyMoment") or start_ms
+        animal_frames = {ts: img_bytes} if type(ts) is int else {}
+        defer_animals = self.animal_reid and self.animal_reid.cold
+        animal_results = [] if defer_animals else self._shadow_animals(body, animal_frames)
         if self.frame_cache is not None:
             try:
                 image_ms = int(body.get("keyMoment") or start_ms or time.time() * 1000)
@@ -5194,7 +5283,9 @@ class WorkerService:
             [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
         face_result = (
-            await self._scan_faces_images([img_bytes]) if event_may_contain_people(body) else None
+            await self._scan_faces_images([img_bytes], camera_id)
+            if event_may_contain_people(body)
+            else None
         )
         self._log_face_result(event_id, camera_id, face_result)
         identities = self._merge_identities(
@@ -5302,10 +5393,9 @@ class WorkerService:
                     else None
                 )
                 if describe_wildlife is not None:
-                    for species in describe_wildlife.append_species:
-                        vlm_result.description = (
-                            f"{vlm_result.description} Detected animal: {species}."
-                        ).strip()
+                    vlm_result.description = with_detected_animals(
+                        vlm_result.description, describe_wildlife.append_species
+                    )
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -5351,9 +5441,7 @@ class WorkerService:
             "preProcessMs": 0,
             "timeElapsedMs": elapsed_ms,
         }
-        delivered = await self._deliver_event_caption(
-            job, self._post_ram_callback(job.res_url, payload)
-        )
+        delivered = await self._deliver_event_caption(job, self._post_caption(job, payload, animal_results))
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, payload, delivered)
         if skip_reason is None:
@@ -5388,6 +5476,9 @@ class WorkerService:
                 elapsed_ms / 1000.0,
                 vlm_result.description,
             )
+
+        if defer_animals:
+            self._shadow_animals(body, animal_frames)
 
     def _retro_image_url(self, entry: dict[str, Any]) -> str | None:
         """Thumbnail URL for a multipleImages entry: reqUrl if valid, else /image/<imageId>."""
@@ -5673,7 +5764,7 @@ class WorkerService:
             query_embeddings.append((None, full_vec))
         # Reuse identities already established for this event by recognizeKeyFrames, plus a
         # fresh face scan of the summary frame.
-        face_result = await self._scan_faces_images(images)
+        face_result = await self._scan_faces_images(images, cam_id)
         self._log_face_result(evt_id, cam_id or "?", face_result)
         identities = self._merge_identities(
             list(self._event_identities.get(evt_id, [])),
@@ -5699,7 +5790,24 @@ class WorkerService:
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         job.set_phase("callback")
-        await self._post_json_callback(job.res_url, {"description": vlm_result.description})
+        description = vlm_result.description
+        # RequestAI has no per-event postVLM flag on some controllers. Always require
+        # the camera's explicit Protect opt-in, even for an exact stored image match.
+        if (
+            self.animal_reid and body.get("postVLM", True) is True
+            and not self.config.vision.caption_object_types and image_ms > 0
+        ):
+            tracker = body.get("trackerID", body.get("trackerId"))
+            if tracker is None or type(tracker) is int:
+                description = await self.animal_reid.description(
+                    description, evt_id, cam_id, job.deadline, moment=image_ms, tracker=tracker
+                )
+        if description == vlm_result.description:
+            await self._post_json_callback(job.res_url, {"description": description})
+        else:
+            await self._post_json_callback(
+                job.res_url, {"description": description}, original_description=vlm_result.description
+            )
         finished = job.set_phase(None)
         elapsed_ms = round((finished - started) * 1000)
         self.caption_count += 1

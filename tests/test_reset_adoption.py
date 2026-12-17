@@ -14,6 +14,13 @@ from keystone.cli import reset_adoption_state
 from keystone.tls import ensure_device_certificate
 
 
+@pytest.fixture(autouse=True)
+def isolate_cli_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep CLI defaults from reading the operator's Homebrew installation."""
+    monkeypatch.delenv("KEYSTONE_CONFIG", raising=False)
+    monkeypatch.setattr("keystone.macos_cli.installed_prefix", lambda: tmp_path)
+
+
 def test_standalone_trust_pins_api_without_contacting_search(tmp_path, monkeypatch):
     monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
@@ -155,7 +162,30 @@ def test_reset_adoption_cli_confirm_dry_run_and_warnings(
     # Second run is a clean no-op.
     rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
     assert rc == 0
-    assert "already clean" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"No adoption state found in {state_dir.resolve()} (already clean).\n"
+
+
+@pytest.mark.parametrize("flag", ["--yes", "--dry-run"])
+def test_reset_adoption_cli_rejects_missing_state_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], flag: str
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("KEYSTONE_STATE_DIR", raising=False)
+    config = tmp_path / "config.yaml"
+    config.write_text("device:\n  advertise_ip: 192.0.2.50\n", encoding="utf-8")
+    service_state = tmp_path / "service-state"
+    _seed_state(service_state)
+    files = {path: path.read_bytes() for path in service_state.rglob("*") if path.is_file()}
+
+    assert cli_main(["reset-adoption", "-c", str(config), "--target", "aikey", flag]) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == (
+        f"reset-adoption: state directory {tmp_path.resolve() / 'state'} does not exist; "
+        "pass --state-dir with the directory Keystone runs with (/var/lib/keystone for the Linux installer)\n"
+    )
+    assert not (tmp_path / "state").exists()
+    assert {path: path.read_bytes() for path in service_state.rglob("*") if path.is_file()} == files
 
 
 def test_reset_adoption_cli_warns_for_search_pin_and_custom_creds(

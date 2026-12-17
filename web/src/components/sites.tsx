@@ -1,6 +1,8 @@
 import { Globe, Power } from "lucide-react"
 
-import { cn } from "cn"
+import { useState } from "react"
+
+import { siteState } from "@/lib/sites"
 import { SectionHead } from "@/components/services"
 import { StatusDot } from "@/components/status"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
@@ -14,18 +16,31 @@ function joinList(values: unknown[] | undefined): string {
 }
 
 
-export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: {
+export function Sites({ sites, connected, canWrite, onToggle, adminToken, onTokenChange }: {
   sites: Site[]
+  connected?: Record<string, boolean>
   canWrite: boolean
   onToggle: (id: string, enabled: boolean) => Promise<boolean>
   adminToken: string
   onTokenChange: (token: string) => void
 }) {
+  const [pending, setPending] = useState<string | null>(null)
+  const [error, setError] = useState("")
+  async function toggle(id: string, enabled: boolean) {
+    if (pending !== null) return
+    setPending(id)
+    setError("")
+    try {
+      if (!(await onToggle(id, enabled))) setError("Site update failed. Check the admin token and server configuration.")
+    } finally {
+      setPending(null)
+    }
+  }
   return (
     <section id="sites" className="scroll-mt-28">
       <SectionHead
         title="Sites"
-        meta={sites.length ? `${sites.filter((s) => s.enabled !== false).length} of ${sites.length} joined` : undefined}
+        meta={sites.length && connected ? `${sites.filter((s) => siteState(s, connected) === "Connected").length} of ${sites.length} connected` : undefined}
       />
       {sites.length === 0 ? (
         <Empty className="border bg-card">
@@ -35,8 +50,8 @@ export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: 
             </EmptyMedia>
             <EmptyTitle>No remote sites</EmptyTitle>
             <EmptyDescription>
-              Add a site so its Protect console adopts this Keystone and streams detections back over the tunnel. Each join
-              is one command on the site: keystone announce --site &lt;id&gt;.
+              Configure the remote console and its credentials in Keystone’s config.yaml, then restart Keystone.
+              Verify the tunnel and complete adoption in Protect.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -49,12 +64,13 @@ export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: 
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground sm:table-cell">Console</TableHead>
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell">Mask</TableHead>
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell">Aliases</TableHead>
-                <TableHead className="h-10 pr-4 text-right text-xs font-medium text-muted-foreground">Enabled</TableHead>
+                <TableHead className="h-10 pr-4 text-right text-xs font-medium text-muted-foreground">AI Key connection</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {sites.map((site) => {
                 const enabled = site.enabled !== false
+                const state = siteState(site, connected)
                 return (
                   <TableRow key={String(site.id)}>
                     <TableCell className="max-w-56 pl-4">
@@ -76,22 +92,19 @@ export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: 
                     </TableCell>
                     <TableCell className="pr-4 text-right">
                       <div className="flex items-center justify-end gap-2">
-                        <StatusDot tone={enabled ? "ok" : "off"} />
-                        {canWrite && enabled ? (
+                        <StatusDot tone={state === "Connected" ? "ok" : "off"} />
+                        <span className="text-[13px]">{state}</span>
+                        {canWrite && (
                           <Button
                             variant="ghost"
                             size="sm"
                             className="h-7 gap-1.5 px-2 text-[13px]"
-                            title="Disconnect this site"
-                            onClick={() => void onToggle(String(site.id), false)}
+                            disabled={pending !== null}
+                            onClick={() => void toggle(site.id, !enabled)}
                           >
                             <Power className="size-3.5" strokeWidth={1.75} />
-                            <span className="text-muted-foreground">Disable</span>
+                            {pending === site.id ? "Saving…" : enabled ? "Disable" : "Enable"}
                           </Button>
-                        ) : canWrite && !enabled ? (
-                          <span className="text-[13px] text-muted-foreground">Off</span>
-                        ) : (
-                          <span className="text-[13px] text-muted-foreground">{enabled ? "On" : "Off"}</span>
                         )}
                       </div>
                     </TableCell>
@@ -102,7 +115,7 @@ export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: 
           </Table>
         </div>
       )}
-      <div className={cn("mt-3 flex flex-wrap items-center gap-2")}>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
         <label className="text-xs text-muted-foreground" htmlFor="site-admin-token">
           Admin token
         </label>
@@ -122,12 +135,7 @@ export function Sites({ sites, canWrite, onToggle, adminToken, onTokenChange }: 
             : "Set web.admin_token on the server, then paste it here to enable site edits."}
         </span>
       </div>
-      {sites.some((s) => s.enabled === false) && (
-        <p className={cn("mt-2 text-xs text-muted-foreground")}>
-          Disabled sites keep their configuration and can be re-enabled from this dashboard. The
-          edit is a single PUT to api/sites.
-        </p>
-      )}
+      {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
     </section>
   )
 }

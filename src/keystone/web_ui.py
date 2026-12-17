@@ -41,7 +41,6 @@ from .config import (
     ADDRESS_FIELDS,
     CREDENTIAL_FIELDS,
     Config,
-    _merge_dict,
     merge_site_mappings,
     read_sites_overlay,
     sites_from_mapping,
@@ -328,6 +327,7 @@ def create_status_app(
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
     config: Config | None = None,
+    on_sites_changed: Callable[[], None] | None = None,
     history: HistoryStore | None = None,
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
@@ -495,8 +495,8 @@ def create_status_app(
         # browser, not even to an authorized reader (the overlay stores them for
         # the poller, the API does not echo them back).
         for entry in merged.values():
-            entry.pop("api_key", None)
-            entry.pop("api_fingerprint", None)
+            for secret in CREDENTIAL_FIELDS:
+                entry.pop(secret, None)
         if not full:
             # Console topology (hosts, IPs, adoption CIDRs) only for authorized
             # readers — LAN exposure must not leak the adoption guard.
@@ -589,7 +589,6 @@ def create_status_app(
         sites_raw = payload.get("sites")
         if not isinstance(sites_raw, dict):
             raise web.HTTPBadRequest(text="'sites' must be an object keyed by site id")
-        merged = read_sites_overlay(config.state_dir)
         for site_id, entry in sites_raw.items():
             if not isinstance(entry, dict):
                 raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
@@ -617,23 +616,6 @@ def create_status_app(
                             "while this site's credentials come from config.yaml; edit "
                             "config.yaml instead"
                         )
-            # Merge the patch into the existing entry instead of replacing it: the
-            # dashboard only knows id/enabled/mask_prefix, so a wholesale replace
-            # would drop controller_host, controller_ips, aliases and trusted_peers.
-            existing = merged.get(str(site_id))
-            base_entry = dict(existing) if isinstance(existing, dict) else {}
-            base_entry.update(entry)
-            merged[str(site_id)] = base_entry
-        candidate = Config()
-        # Carry the LIVE primary host into validation: a bare Config() defaults
-        # controller.host to 192.168.1.1, so a site pointing at the real primary
-        # would slip past the primary-host guard and overwrite its pin.
-        candidate.controller.host = config.controller.host
-        _merge_dict(candidate, {"sites": merged}, [])
-        try:
-            candidate.validate_sites()
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
         async with sites_write_lock:
             # Re-read and re-merge inside the lock so two concurrent PUTs
             # cannot each clobber the other's sites.
@@ -646,9 +628,6 @@ def create_status_app(
             # than replacing it and losing controller_host and friends.
             for site_id, patch in sites_raw.items():
                 key = str(site_id)
-                if patch is None:
-                    final.pop(key, None)
-                    continue
                 base = dict(final.get(key) or {})
                 base.update(patch)
                 final[key] = base
@@ -658,13 +637,15 @@ def create_status_app(
             live = merge_site_mappings(config.sites_file_mapping, final)
             recheck = Config()
             recheck.controller.host = config.controller.host  # live primary host, not the default
-            _merge_dict(recheck, {"sites": live}, [])
             try:
+                recheck.sites = sites_from_mapping(live)
                 recheck.validate_sites()
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
             await asyncio.to_thread(write_sites_overlay, config.state_dir, final)
-            config.sites = sites_from_mapping(live)
+            config.sites = recheck.sites
+            if on_sites_changed is not None:
+                on_sites_changed()
         LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
         return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
 

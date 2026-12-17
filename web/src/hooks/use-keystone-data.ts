@@ -140,6 +140,7 @@ export function useKeystoneData(): KeystoneData {
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
+  const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
   const demoTick = useRef(0)
@@ -252,6 +253,7 @@ export function useKeystoneData(): KeystoneData {
   else connection = "live"
 
   const setAdminToken = useCallback((next: string) => {
+    setSiteDetails([])
     saveAdminToken(next)
     setAdminTokenState(next.trim())
   }, [])
@@ -270,13 +272,14 @@ export function useKeystoneData(): KeystoneData {
         if (!res.ok) return
         const body = (await res.json()) as { sites?: Site[] }
         if (cancelled || !Array.isArray(body.sites)) return
-        setStatus((s) => ({ ...s, sites: body.sites }))
+        setSiteDetails(body.sites)
       } catch {
         // A bad token just leaves the redacted view in place.
       }
     }
-    void load()
+    const timer = window.setTimeout(load, 500)
     return () => {
+      window.clearTimeout(timer)
       cancelled = true
     }
   }, [pollable, adminToken])
@@ -295,14 +298,21 @@ export function useKeystoneData(): KeystoneData {
         headers,
         body: JSON.stringify({ sites: { [id]: { enabled } } }),
       })
-        .then((res) => res.ok)
+        .then(async (res) => {
+          if (res.ok) await poll()
+          return res.ok
+        })
         .catch(() => false)
     },
-    [adminToken],
+    [adminToken, poll],
   )
 
+  const details = new Map(siteDetails.map((site) => [site.id, site]))
   return {
-    status,
+    status: siteDetails.length ? {
+      ...status,
+      sites: status.sites?.map((site) => ({ ...details.get(site.id), ...site })),
+    } : status,
     events,
     activity,
     connection,

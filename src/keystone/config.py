@@ -847,6 +847,15 @@ class Config:
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
+    def ai_key_identity(self, site_id: str | None, primary_mac: str) -> str:
+        """Use the same device identity for a site's control and media requests."""
+        if site_id is None:
+            return primary_mac
+        site = self.sites.get(site_id)
+        if site is None or not site.enabled:
+            raise ValueError("Unknown or disabled AI Key site")
+        return site.attach_mac or primary_mac
+
     def validate_sites(self) -> None:
         """Normalize sites.* entries (ids, peers, pre-known console IPs, attach MACs)."""
         from ipaddress import ip_address, ip_network

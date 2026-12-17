@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.16
+
+### Changelog
+
+- Manage multiple Protect sites on one Keystone server: authenticated topology editing from the dashboard, independent control sessions per site and verified adoption status. The primary configuration is preserved and no cameras are enrolled automatically.
+- Includes upstream through 069b8d4 (#465).
+
 ## 0.1.15
 
 Adds `web.use_tls` so the dashboard can be served over TLS with the device certificate.

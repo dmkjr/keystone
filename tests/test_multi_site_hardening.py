@@ -280,10 +280,10 @@ def test_overlay_absent_leaves_config_sites(tmp_path):
 # ----------------------------------- 6/7. admin token gate + limiter behaviour
 
 
-def _sites_app(cfg: Config):
+def _sites_app(cfg: Config, **kwargs):
     from keystone.web_ui import create_status_app
 
-    return create_status_app(lambda: {}, events_provider=lambda: [], config=cfg)
+    return create_status_app(lambda: {}, events_provider=lambda: [], config=cfg, **kwargs)
 
 
 def _route_handler(app, method: str, path: str):
@@ -654,7 +654,8 @@ async def test_site_control_session_fails_closed_when_autopin_off(tmp_path):
 # passed only because every mock console shared one cert, so the single
 # primary-pinned connector never visibly broke a site.
 
-async def test_second_site_with_different_cert_connects(tmp_path):
+@pytest.mark.parametrize("join_live", [False, True])
+async def test_second_site_with_different_cert_connects(tmp_path, join_live):
     import ssl as ssl_mod
 
     from cryptography import x509
@@ -671,18 +672,27 @@ async def test_second_site_with_different_cert_connects(tmp_path):
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(protocols=("ucp4",))
         await ws.prepare(request)
-        # Drain without answering: connected state flips right after the
-        # handshake, so an answer-less console is enough for this test.
+        if join_live:
+            from keystone.ucp4 import decode_message, make_response
+
+            sync = decode_message(await ws.receive_bytes())
+            assert sync.header["action"] == "timeSync"
+            if request.remote == "::1":
+                assert request.headers["x-token"] == "t-beta"
+                assert request.headers["x-adopted"] == "false"
+            else:
+                assert "x-token" not in request.headers
+            await ws.send_bytes(make_response(sync.header["id"], {}, error=None, error_code=0))
         async for _ in ws:
             pass
         return ws
 
-    async def _serve(bind: str, ssl_ctx: ssl_mod.SSLContext) -> tuple[web.AppRunner, int]:
+    async def _serve(bind: str, ssl_ctx: ssl_mod.SSLContext, port: int = 0) -> tuple[web.AppRunner, int]:
         app = web.Application()
         app.router.add_get("/", ws_handler)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        await web.TCPSite(runner, bind, 0, ssl_context=ssl_ctx).start()
+        await web.TCPSite(runner, bind, port, ssl_context=ssl_ctx).start()
         return runner, runner.addresses[0][1]
 
     def _fp(cert_path) -> str:
@@ -698,11 +708,9 @@ async def test_second_site_with_different_cert_connects(tmp_path):
     a_fp, b_fp = _fp(a_cert), _fp(b_cert)
     assert a_fp != b_fp, "the two consoles must present different certs"
 
-    # Only console B listens where the site points; console A exists only to
-    # supply a DIFFERENT fingerprint for the primary's (unused) control pin,
-    # proving the site socket is not validated against the primary's cert.
-    runner_a, _a_port = await _serve("127.0.0.1", build_server_ssl_context(a_cert, a_key))
-    runner_b, b_port = await _serve("::1", build_server_ssl_context(b_cert, b_key))
+    # Bind both loopback families on the same port for concurrent primary and site sockets.
+    runner_a, a_port = await _serve("127.0.0.1", build_server_ssl_context(a_cert, a_key))
+    runner_b, b_port = await _serve("::1", build_server_ssl_context(b_cert, b_key), a_port)
 
     cfg = Config(state_dir=tmp_path / "state")
     cfg.controller.host = "127.0.0.1"
@@ -720,9 +728,8 @@ async def test_second_site_with_different_cert_connects(tmp_path):
     }
 
     store = DeviceStateStore(cfg.state_dir)
-    # Site-joined only: the run loop drives per-site connections when active
-    # sites exist even without primary adoption.
-    store.set_site_adopted("beta", token="t-beta", hosts=["::1:0"])
+    store.state["adopted"] = join_live
+    store.set_site_adopted("beta", token="t-beta", hosts=[f"::1:{b_port}"], pending=join_live)
     store.save()
 
     client_ssl = build_client_ssl_context(
@@ -743,13 +750,17 @@ async def test_second_site_with_different_cert_connects(tmp_path):
     await svc.start()
     try:
         deadline = asyncio.get_running_loop().time() + 5.0
-        while svc.sites_connected().get("beta") is not True:
+        while not svc.sites_connected().get("beta") or (join_live and not svc.connected):
             if asyncio.get_running_loop().time() >= deadline:
                 pytest.fail(
                     "site with a DIFFERENT console certificate never connected "
                     f"(last_error={svc.last_error!r})"
                 )
             await asyncio.sleep(0.02)
+        assert store.site_adopted("beta")
+        if join_live:
+            assert "token" not in store.site_management("beta")
+            assert svc.connected
         # The site socket rode its own pinned session, not the primary's.
         assert svc._site_sessions, "site control needs its own session"
         assert all(s is not svc._session for s in svc._site_sessions.values())
@@ -1689,3 +1700,146 @@ def test_load_config_accepts_lan_bind_without_token(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("web:\n  bind_host: 0.0.0.0\n")
     assert load_config(path).web.bind_host == "0.0.0.0"
+
+
+async def test_primary_and_site_run_independently(tmp_path, monkeypatch):
+    site = SiteConfig(id="remote", controller_host="192.0.2.70")
+    cfg, store, ctrl = _service(tmp_path, monkeypatch, sites={"remote": site}, adopted=True)
+    store.set_site_adopted("remote", token="test", hosts=["192.0.2.70:7442"])
+    primary, remote, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def connect(site_id=None):
+        calls.append(site_id)
+        (primary if site_id is None else remote).set()
+        try:
+            await asyncio.Future()
+        finally:
+            if site_id:
+                stopped.set()
+
+    monkeypatch.setattr(ctrl, "_connect_once", connect)
+    await ctrl.start()
+    try:
+        await asyncio.wait_for(primary.wait(), 2)
+        await asyncio.wait_for(remote.wait(), 2)
+        site.enabled = False
+        ctrl.refresh_sites()
+        await asyncio.wait_for(stopped.wait(), 2)
+        remote.clear()
+        site.enabled = True
+        ctrl.refresh_sites()
+        await asyncio.wait_for(remote.wait(), 2)
+        assert calls.count(None) == 1
+        assert calls.count("remote") == 2
+    finally:
+        await ctrl.stop()
+
+
+async def test_remote_ai_settings_do_not_replace_primary(tmp_path, monkeypatch):
+    _, store, ctrl = _service(tmp_path, monkeypatch, sites={"acme": ACME}, adopted=True)
+    action = "changeAiInferAgentSettings"
+    store.state[action] = {"enableFaceRecognize": False}
+    await ctrl._dispatch_command(action, {"enableFaceRecognize": True}, site_id="acme")
+    assert store.state[action] == {"enableFaceRecognize": False}
+    assert ctrl._site_state("acme", action) == {"enableFaceRecognize": True}
+
+
+async def test_yaml_site_enabled_patch_keeps_host(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    cfg.web.admin_token = "test"
+    cfg.sites_file_mapping = {"remote": {"controller_host": "192.0.2.70"}}
+    handler = _route_handler(_sites_app(cfg), "PUT", "/api/sites")
+    req = _sites_req("PUT", "/api/sites", token="test")
+    req.json = lambda: asyncio.sleep(0, result={"sites": {"remote": {"enabled": False}}})
+    assert (await handler(req)).status == 200
+    assert not cfg.sites["remote"].enabled
+    assert cfg.sites["remote"].controller_host == "192.0.2.70"
+
+
+async def test_site_enrollment_leaves_primary_running(tmp_path, monkeypatch):
+    site = SiteConfig(id="remote", controller_host="192.0.2.70", attach_mac="021122334455")
+    _, store, ctrl = _service(tmp_path, monkeypatch, sites={"remote": site}, adopted=True)
+    store.state["changeAiInferAgentSettings"] = {"enableSTT": True}
+    payload = {"protocol": "wss", "token": "remote-only", "hosts": ["192.0.2.70:7442"]}
+
+    async def authenticated(_req):
+        return payload, None
+
+    monkeypatch.setattr(ctrl, "_parse_and_authenticate", authenticated)
+    generation = ctrl._adoption_generation
+    req = _adopt_req("/api/sites/remote/adopt", payload, "192.0.2.70")
+    assert (await ctrl._http_adopt(req)).status == 200
+    assert ctrl._adoption_generation == generation
+    assert store.state["changeAiInferAgentSettings"] == {"enableSTT": True}
+    assert store.adopted and not store.site_adopted("remote")
+    assert "x-token" not in ctrl._ws_headers()
+    headers = ctrl._ws_headers("remote")
+    assert headers["x-token"] == "remote-only"
+    assert headers["x-ident"] == site.attach_mac
+    assert headers["x-adopted"] == "false"
+    assert not store.confirm_site_adoption("remote", "stale")
+    assert store.confirm_site_adoption("remote", "remote-only")
+    assert "x-token" not in ctrl._ws_headers("remote")
+    assert ctrl._ws_headers("remote")["x-adopted"] == "true"
+    assert DeviceStateStore(store.path.parent).site_adopted("remote")
+
+
+def test_media_identity_follows_active_site(tmp_path):
+    from keystone.worker import _JOB_SITE
+
+    cfg = Config()
+    site = SiteConfig(id="remote", controller_host="192.0.2.70", attach_mac="021122334455")
+    cfg.sites = {"remote": site}
+    worker = _worker_stub(cfg)
+    worker.store = DeviceStateStore(tmp_path)
+    token = _JOB_SITE.set("remote")
+    try:
+        assert worker._controller_headers()["x-ident"] == site.attach_mac
+        site.enabled = False
+        with pytest.raises(ValueError):
+            worker._controller_headers()
+    finally:
+        _JOB_SITE.reset(token)
+    assert worker._controller_headers()["x-ident"] == worker.store.mac
+
+
+async def test_dashboard_site_lifecycle_preserves_active_adoption(tmp_path):
+    from keystone.config import read_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    active = set()
+    app = _sites_app(cfg, active_site_ids=lambda: active)
+    put = _route_handler(app, "PUT", "/api/sites")
+
+    async def save(entry, operation="edit"):
+        req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+        req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+            0, result={"operation": operation, "sites": {"remote": entry}}
+        )
+        return await put(req)
+
+    topology = {
+        "controller_host": "console.example",
+        "trusted_peers": ["192.0.2.1"],
+    }
+    assert (await save(topology, "create")).status == 200
+    assert cfg.sites["remote"].trusted_peers == ["192.0.2.1/32"]
+    with pytest.raises(web.HTTPConflict):
+        await save(topology, "create")
+    with pytest.raises(web.HTTPBadRequest):
+        await save({"trusted_peers": ["0.0.0.0/0"]})
+    with pytest.raises(web.HTTPBadRequest):
+        await save({"controller_host": "https://console.example"})
+    active.add("remote")
+    with pytest.raises(web.HTTPConflict):
+        await save({"controller_host": "other.example"})
+    with pytest.raises(web.HTTPConflict):
+        await save(None)
+    assert (await save({"mask_prefix": "Remote"})).status == 200
+    active.clear()
+    assert (await save(None)).status == 200
+    assert not cfg.sites
+    assert not read_sites_overlay(cfg.state_dir)

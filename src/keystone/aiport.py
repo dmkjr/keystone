@@ -1528,8 +1528,7 @@ class AiPortService:
             app.router.add_get(f"/api/{ver}/info", self._http_status)
             app.router.add_post(f"/api/{ver}/info", self._http_status)
         app.router.add_get("/api/info", self._http_status)
-        for site_id in self.config.sites:
-            app.router.add_post(f"/api/sites/{site_id}/manage", self._http_manage)
+        app.router.add_post("/api/sites/{site_id}/manage", self._http_manage)
         return app
 
     def _session_valid(self, request: web.Request) -> bool:
@@ -1604,6 +1603,8 @@ class AiPortService:
         controller = self.config.controller
         site_id = _site_from_path(request.path)
         site = self.config.sites.get(site_id) if site_id else None
+        if site_id and site is None:
+            return web.json_response({"error": "Unknown site"}, status=404)
         if site is not None and not site.enabled:
             return web.json_response({"error": "Site disabled"}, status=409)
         if site is not None:
@@ -1684,6 +1685,8 @@ class AiPortService:
                 return web.json_response({"error": "Authentication required"}, status=401)
 
             if site_id:
+                if self.config.sites.get(site_id) is not site:
+                    return web.json_response({"error": "Site changed during adoption"}, status=409)
                 if self.store.site_adopted(site_id):
                     return web.json_response({"error": "Already adopted"}, status=409)
                 # One AI Port serves a single avclient WSS: the first active

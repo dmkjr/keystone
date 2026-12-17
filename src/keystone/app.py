@@ -172,14 +172,19 @@ class KeystoneRuntime:
                 cameras[cid] = cam.name
         return cameras
 
+    def _active_site_ids(self) -> set[str]:
+        sites = set(self.store.active_site_ids()) if self.store else set()
+        if self.aiport:
+            sites.update(self.aiport.store.active_site_ids())
+        return sites
+
     def _sites_status(self) -> list[dict[str, Any]]:
-        # Seed view mirrors the non-full GET api/sites keep-list exactly
-        # (id/enabled/mask_prefix). Console topology and aliases stay behind
-        # the x-token full read so seed and snapshot can never diverge.
+        # Keep topology behind the authenticated sites endpoint.
         return [
             {
                 "id": site.id,
                 "enabled": site.enabled,
+                "adopted": bool(self.store and self.store.site_adopted(site.id)),
                 "mask_prefix": site.mask_prefix,
             }
             for site in self.config.sites.values()
@@ -206,7 +211,7 @@ class KeystoneRuntime:
                 "enabled": ai_key,
                 "adopted": self.store.adopted if self.store else False,
                 "connected": self.control.connected if self.control else False,
-                "sitesConnected": (dict(self.control._site_connected) if self.control else {}),
+                "sitesConnected": (self.control.sites_connected() if self.control else {}),
                 "connections": self.control.connections if self.control else 0,
                 "lastError": self.control.last_error if self.control else None,
                 "consoleName": console_info.get("consoleName"),
@@ -609,6 +614,8 @@ class KeystoneRuntime:
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
                 config=self.config,
+                on_sites_changed=self.control.refresh_sites if self.control else None,
+                active_site_ids=self._active_site_ids,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
                 external_origin=self.config.web.external_origin,

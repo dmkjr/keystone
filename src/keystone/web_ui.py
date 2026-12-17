@@ -41,9 +41,9 @@ from .config import (
     ADDRESS_FIELDS,
     CREDENTIAL_FIELDS,
     Config,
-    _merge_dict,
     merge_site_mappings,
     read_sites_overlay,
+    sanitize_sites_overlay,
     sites_from_mapping,
     write_sites_overlay,
 )
@@ -328,6 +328,8 @@ def create_status_app(
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
     config: Config | None = None,
+    on_sites_changed: Callable[[], None] | None = None,
+    active_site_ids: Callable[[], set[str]] = set,
     history: HistoryStore | None = None,
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
@@ -479,30 +481,20 @@ def create_status_app(
     def _sites_snapshot(*, full: bool = False) -> list[dict[str, Any]]:
         if config is None:
             return []
-        merged = read_sites_overlay(config.state_dir)
-        for site in config.sites.values():
-            entry = {
-                "id": site.id,
-                "enabled": site.enabled,
-                "controller_host": site.controller_host,
-                "controller_ips": list(site.controller_ips),
-                "mask_prefix": site.mask_prefix,
-                "aliases": list(site.aliases),
-                "trusted_peers": list(site.trusted_peers),
-            }
-            merged[site.id] = entry | (merged.get(site.id) or {})
-        # Per-site integration keys are credentials: they are never returned to a
-        # browser, not even to an authorized reader (the overlay stores them for
-        # the poller, the API does not echo them back).
-        for entry in merged.values():
-            entry.pop("api_key", None)
-            entry.pop("api_fingerprint", None)
-        if not full:
-            # Console topology (hosts, IPs, adoption CIDRs) only for authorized
-            # readers — LAN exposure must not leak the adoption guard.
-            keep = ("id", "enabled", "mask_prefix")
-            return [{k: v for k, v in merged[k].items() if k in keep} for k in sorted(merged)]
-        return [merged[k] for k in sorted(merged)]
+        active = active_site_ids() if full else set()
+        snapshots = []
+        for site_id, site in sorted(config.sites.items()):
+            entry = {"id": site_id, "enabled": site.enabled, "mask_prefix": site.mask_prefix}
+            if full:
+                file_entry = config.sites_file_mapping.get(site_id) or {}
+                entry.update(
+                    {field: getattr(site, field) for field in ADDRESS_FIELDS},
+                    attach_mac=site.attach_mac,
+                    topology_locked=site_id in active or any(file_entry.get(f) for f in CREDENTIAL_FIELDS),
+                    removable=site_id not in active and site_id not in config.sites_file_mapping,
+                )
+            snapshots.append(entry)
+        return snapshots
 
     async def api_sites(request: web.Request) -> web.Response:
         # The full view carries console hosts, IPs and adoption CIDRs, so it is
@@ -510,7 +502,7 @@ def create_status_app(
         # the topology would cross the network in clear text on a plain read.
         full = _sites_write_allowed_from(request) and await _sites_token_ok(request)
         return web.json_response(
-            {"sites": _sites_snapshot(full=full)},
+            {"sites": _sites_snapshot(full=full), "authorized": full},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -569,6 +561,19 @@ def create_status_app(
         peer = normalize_ip(request.remote or "")
         return peer in {"127.0.0.1", "::1"}
 
+    def site_host(value: str) -> str:
+        host = value.strip()
+        try:
+            address = ip_address(host)
+        except ValueError:
+            label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+            if len(host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*", host):
+                raise web.HTTPBadRequest(text="Enter a Protect hostname or IP address without a URL or port") from None
+            return host.lower()
+        if "%" in host:
+            raise web.HTTPBadRequest(text="Enter an unscoped Protect IP address")
+        return str(address)
+
     async def api_sites_write(request: web.Request) -> web.Response:
         if config is None or not config.web.admin_token:
             raise web.HTTPServiceUnavailable(
@@ -589,84 +594,83 @@ def create_status_app(
         sites_raw = payload.get("sites")
         if not isinstance(sites_raw, dict):
             raise web.HTTPBadRequest(text="'sites' must be an object keyed by site id")
-        merged = read_sites_overlay(config.state_dir)
-        for site_id, entry in sites_raw.items():
-            if not isinstance(entry, dict):
-                raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
-            # Credentials are never accepted from the browser: per-site keys and
-            # pins belong in config.yaml, and accepting them here would both store
-            # them in the overlay and echo them back through the site list.
-            # Imported from config so this guard cannot drift from the fields
-            # merge_site_mappings strips.
-            for secret in CREDENTIAL_FIELDS:
-                if secret in entry:
-                    raise web.HTTPBadRequest(
-                        text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
-                        "configure it in config.yaml"
-                    )
-            # A site defined in config.yaml carries its credentials from there.
-            # Repointing it at a different console through the dashboard would
-            # send that key (and its pin) to a host the browser chose, and
-            # widening trusted_peers would change who may adopt it.
-            file_entry = config.sites_file_mapping.get(str(site_id).strip().lower()) or {}
-            if any(file_entry.get(f) for f in CREDENTIAL_FIELDS):
-                for field in ADDRESS_FIELDS:
-                    if field in entry and entry[field] != file_entry.get(field):
-                        raise web.HTTPBadRequest(
-                            text=f"sites.{site_id}.{field} cannot be changed from the dashboard "
-                            "while this site's credentials come from config.yaml; edit "
-                            "config.yaml instead"
-                        )
-            # Merge the patch into the existing entry instead of replacing it: the
-            # dashboard only knows id/enabled/mask_prefix, so a wholesale replace
-            # would drop controller_host, controller_ips, aliases and trusted_peers.
-            existing = merged.get(str(site_id))
-            base_entry = dict(existing) if isinstance(existing, dict) else {}
-            base_entry.update(entry)
-            merged[str(site_id)] = base_entry
-        candidate = Config()
-        # Carry the LIVE primary host into validation: a bare Config() defaults
-        # controller.host to 192.168.1.1, so a site pointing at the real primary
-        # would slip past the primary-host guard and overwrite its pin.
-        candidate.controller.host = config.controller.host
-        _merge_dict(candidate, {"sites": merged}, [])
-        try:
-            candidate.validate_sites()
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+        operation = payload.get("operation")
+        if operation not in (None, "create", "edit"):
+            raise web.HTTPBadRequest(text="Unknown site operation")
         async with sites_write_lock:
-            # Re-read and re-merge inside the lock so two concurrent PUTs
-            # cannot each clobber the other's sites.
-            current = read_sites_overlay(config.state_dir)
-            final: dict[str, dict[str, Any]] = {
-                str(k): dict(v) for k, v in current.items() if isinstance(v, dict)
-            }
-            # Patch semantics: the dashboard sends only the fields it owns
-            # (usually just `enabled`), so merge into the stored entry rather
-            # than replacing it and losing controller_host and friends.
-            for site_id, patch in sites_raw.items():
-                key = str(site_id)
-                if patch is None:
-                    final.pop(key, None)
+            final = sanitize_sites_overlay(
+                config.sites_file_mapping, read_sites_overlay(config.state_dir)
+            )
+            active = active_site_ids()
+            for site_id, entry in sites_raw.items():
+                if not re.fullmatch(r"[a-z0-9._-]{1,64}", site_id):
+                    raise web.HTTPBadRequest(text="Use 1–64 lowercase letters, digits, periods, underscores or hyphens for the site ID")
+                site = config.sites.get(site_id)
+                file_entry = config.sites_file_mapping.get(site_id) or {}
+                if operation == "create" and site is not None:
+                    raise web.HTTPConflict(text="This site ID is already in use")
+                if operation == "edit" and site is None:
+                    raise web.HTTPConflict(text="This site no longer exists")
+                if entry is None:
+                    if site_id in active or site_id in config.sites_file_mapping:
+                        raise web.HTTPConflict(text="Remove adoption in Protect first and manage config.yaml sites on the server")
+                    final.pop(site_id, None)
                     continue
-                base = dict(final.get(key) or {})
-                base.update(patch)
-                final[key] = base
+                if not isinstance(entry, dict):
+                    raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object or null")
+                for secret in CREDENTIAL_FIELDS:
+                    if secret in entry:
+                        raise web.HTTPBadRequest(text=f"{secret} must be configured in config.yaml")
+                for field, value in entry.items():
+                    if field == "enabled" and isinstance(value, bool):
+                        continue
+                    if field in ("controller_host", "mask_prefix", "attach_mac") and isinstance(value, str):
+                        continue
+                    if field in ADDRESS_FIELDS and field != "controller_host" and isinstance(value, list):
+                        if all(isinstance(item, str) for item in value):
+                            continue
+                    raise web.HTTPBadRequest(text=f"Invalid or unsupported site field: {field}")
+                if "controller_host" in entry and entry["controller_host"] != getattr(site, "controller_host", None):
+                    entry["controller_host"] = site_host(entry["controller_host"])
+                if "aliases" in entry and entry["aliases"] != getattr(site, "aliases", None):
+                    entry["aliases"] = [site_host(alias) for alias in entry["aliases"]]
+                if any(file_entry.get(f) for f in CREDENTIAL_FIELDS):
+                    for field in (*ADDRESS_FIELDS, "attach_mac"):
+                        if field in entry and entry[field] != file_entry.get(field):
+                            raise web.HTTPBadRequest(text=f"{field} is managed in config.yaml for this site")
+                if site_id in active:
+                    for field in (*ADDRESS_FIELDS, "attach_mac"):
+                        if field in entry and entry[field] != getattr(site, field, None):
+                            raise web.HTTPConflict(text="Remove this device in Protect before changing site topology")
+                final[site_id] = {**final.get(site_id, {}), **entry}
             # config.yaml sites are not part of the overlay: keep them in the live
             # config so a dashboard save cannot drop them (their _site_connect
             # loops would otherwise end).
             live = merge_site_mappings(config.sites_file_mapping, final)
             recheck = Config()
             recheck.controller.host = config.controller.host  # live primary host, not the default
-            _merge_dict(recheck, {"sites": live}, [])
             try:
+                recheck.sites = sites_from_mapping(live)
                 recheck.validate_sites()
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
-            await asyncio.to_thread(write_sites_overlay, config.state_dir, final)
-            config.sites = sites_from_mapping(live)
+            # Commit without yielding so adoption cannot start between checking
+            # the site's persisted state and publishing the new configuration.
+            try:
+                write_sites_overlay(
+                    config.state_dir, sanitize_sites_overlay(config.sites_file_mapping, final)
+                )
+            except OSError as exc:
+                LOG.warning("Unable to save dashboard sites: %s", exc)
+                raise web.HTTPServiceUnavailable(text="Keystone could not save site configuration") from exc
+            config.sites = {
+                site_id: config.sites[site_id] if config.sites.get(site_id) == site else site
+                for site_id, site in recheck.sites.items()
+            }
+            if on_sites_changed is not None:
+                on_sites_changed()
         LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
-        return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
+        return web.json_response({"sites": _sites_snapshot(full=True), "authorized": True}, headers={"Cache-Control": "no-store"})
 
     if animal_shadow is not None:
         _animal_routes(app, animal_shadow)

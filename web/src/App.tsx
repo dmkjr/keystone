@@ -89,8 +89,9 @@ export default function App() {
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
           <Sites
             sites={status.sites ?? []}
-            canWrite={Boolean(status.sitesWritable) && Boolean(data.adminToken)}
-            onToggle={data.toggleSite}
+            connected={data.connection === "live" ? status.control?.sitesConnected : undefined}
+            canWrite={data.connection === "live" && Boolean(status.sitesWritable) && data.sitesAuthorized}
+            onSave={data.saveSite}
             adminToken={data.adminToken}
             onTokenChange={data.setAdminToken}
           />

@@ -188,13 +188,29 @@ class DeviceStateStore:
         entry = sites.get(site_id) if isinstance(sites, dict) else None
         return bool(isinstance(entry, dict) and entry.get("adopted"))
 
-    def set_site_adopted(self, site_id: str, *, token: str, hosts: list[str]) -> None:
-        sites = self.state.setdefault("sites", {})
-        sites[site_id] = {
-            "adopted": True,
+    def set_site_adopted(
+        self, site_id: str, *, token: str, hosts: list[str], pending: bool = False
+    ) -> None:
+        self._save_site(site_id, {
+            "adopted": not pending,
             "management": {"token": token, "hosts": hosts, "protocol": "wss"},
-        }
-        self.save()
+        })
+
+    def _save_site(self, site_id: str, entry: dict[str, Any]) -> None:
+        sites = {**self.state.get("sites", {}), site_id: entry}
+        state = {**self.state, "sites": sites}
+        self._save_state(state)
+        self.state = state
+
+    def confirm_site_adoption(self, site_id: str, token: str) -> bool:
+        management = self.site_management(site_id)
+        if not token or not management or management.get("token") != token or self.site_adopted(site_id):
+            return False
+        entry = dict(self.state["sites"][site_id])
+        entry["adopted"] = True
+        entry["management"] = {k: v for k, v in management.items() if k != "token"}
+        self._save_site(site_id, entry)
+        return True
 
     def clear_site_adoption(self, site_id: str) -> None:
         sites = self.state.get("sites")
@@ -207,17 +223,16 @@ class DeviceStateStore:
         return entry.get("management") if isinstance(entry, dict) else None
 
     def any_site_ready(self) -> bool:
-        sites = self.state.get("sites")
-        if not isinstance(sites, dict):
-            return False
-        return any(
-            isinstance(e, dict) and (e.get("adopted") or (e.get("management") or {}).get("token"))
-            for e in sites.values()
-        )
+        return bool(self.active_site_ids())
 
     def active_site_ids(self) -> list[str]:
-        sites = self.state.get("sites") or {}
-        return [sid for sid, e in sites.items() if isinstance(e, dict) and e.get("adopted")]
+        sites = self.state.get("sites")
+        if not isinstance(sites, dict):
+            return []
+        return [
+            sid for sid in sites
+            if self.site_adopted(sid) or (self.site_management(sid) or {}).get("token")
+        ]
 
     def set_motion_source(self, key: str, selected: bool) -> None:
         known = set(self.state.get("motion_alarm_cameras", ()))
@@ -292,12 +307,11 @@ class ControlService:
         self._auth_limiter = AuthRateLimiter()
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
-        self._site_wakes: dict[str, asyncio.Event] = {}
+        self._site_tasks: dict[str, asyncio.Task[None]] = {}
         self._site_ws: dict[str, aiohttp.ClientWebSocketResponse] = {}
         self._site_connected: dict[str, bool] = {}
         self._site_sessions: dict[tuple[str, str], aiohttp.ClientSession] = {}
         self._time_sync_id: str | None = None
-        self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
         self._adoption_generation = 0
         self._state_epoch = 0
@@ -505,9 +519,8 @@ class ControlService:
         app.router.add_post("/api/info", self._http_info)
         app.router.add_post("/api/adopt", self._http_adopt)
         app.router.add_post("/api/readopt", self._http_adopt)
-        for site_id in self.config.sites:
-            app.router.add_post(f"/api/sites/{site_id}/adopt", self._http_adopt)
-            app.router.add_post(f"/api/sites/{site_id}/readopt", self._http_adopt)
+        app.router.add_post("/api/sites/{site_id}/adopt", self._http_adopt)
+        app.router.add_post("/api/sites/{site_id}/readopt", self._http_adopt)
         return app
 
     async def _parse_and_authenticate(
@@ -574,6 +587,7 @@ class ControlService:
     async def _http_adopt(self, request: web.Request) -> web.Response:
         controller = self.config.controller
         site_hint = _site_from_path(request.path)
+        matched_config = self.config.sites.get(site_hint) if site_hint else None
         site_match = await self._match_site(request.remote, site_hint) if site_hint else None
         controller_ips = (
             set()
@@ -627,7 +641,7 @@ class ControlService:
                 site_id = site_hint
             else:
                 site_id = None
-            if site_id and self.store.site_adopted(site_id) and not is_readopt:
+            if site_id and site_id in self.store.active_site_ids() and not is_readopt:
                 LOG.warning("Rejected %s from %s: site already adopted", request.path, request.remote)
                 return web.json_response({"error": "Already adopted"}, status=409)
             if not site_id and self.store.adopted and not is_readopt:
@@ -657,9 +671,9 @@ class ControlService:
 
             if site_id:
                 site = self.config.sites.get(site_id)
-                if site is None:
+                if site is None or site is not matched_config:
                     return web.json_response(
-                        {"error": "Site not configured in this service run (restart to pick up PUT api/sites)"},
+                        {"error": "Site changed during adoption"},
                         status=409,
                     )
                 site_ips = set(site.controller_ips) or await asyncio.to_thread(
@@ -683,56 +697,45 @@ class ControlService:
                 LOG.warning("Rejected %s: controller host mismatch (%r)", request.path, hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 
-            if is_readopt:
-                if site_id:
-                    self.store.clear_site_adoption(site_id)
-                else:
-                    self.store.state["adopted"] = False
-            self.store.state.pop("changeAiInferAgentSettings", None)
-            self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
-            self._last_protect_stt_enabled = None
-            self._last_protect_lpr_enabled = None
-            self._post_vlm_by_camera.clear()
             if site_id:
-                site = self.config.sites.get(site_id)
-                if site is None:
-                    # Site routes are registered at startup; a site added or
-                    # removed via the dashboard PUT is not adoptable until
-                    # restart. Answer 409 rather than crashing with KeyError.
-                    raise web.HTTPConflict(
-                        text="Site not configured in this service run (restart Keystone to pick up PUT api/sites)"
-                    )
+                if self.config.sites.get(site_id) is not site or not site.enabled:
+                    raise web.HTTPConflict(text="Site changed during adoption")
                 self.store.set_site_adopted(
                     site_id,
                     token=token,
+                    pending=True,
                     hosts=[f"{site.controller_host}:{self.config.controller.control_port}"],
                 )
-                self._wake_site(site_id)
+                self.refresh_sites(reconnect=site_id)
             else:
+                if is_readopt:
+                    self.store.state["adopted"] = False
+                self.store.state.pop("changeAiInferAgentSettings", None)
+                self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
+                self._last_protect_stt_enabled = None
+                self._last_protect_lpr_enabled = None
+                self._post_vlm_by_camera.clear()
                 self.store.state["management"] = {
                     "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
                     "protocol": "wss",
                     "mode": 0,
                     "token": token,
                 }
+                self.store.save()
+                self.last_error = None
+                self._adoption_generation += 1
                 self._wake.set()
-            self.store.save()
-            self.last_error = None
-            self._adoption_generation += 1
-            ws_to_close = self._ws
-            site_ws_to_close = self._site_ws.get(site_id) if site_id else None
+            ws_to_close = self._site_ws.get(site_id) if site_id else self._ws
             LOG.info("Accepted Protect adoption request from %s; connecting control socket", request.remote)
 
         if ws_to_close is not None and not ws_to_close.closed:
             await ws_to_close.close()
-        if site_ws_to_close is not None and not site_ws_to_close.closed:
-            await site_ws_to_close.close()
         return web.json_response({"status": "ok"})
 
     def _ws_headers(self, site_id: str | None = None) -> dict[str, str]:
         advertise_ip = self.config.device.advertise_ip
         headers = {
-            "x-ident": self.store.mac,
+            "x-ident": self.config.ai_key_identity(site_id, self.store.mac),
             "x-type": self.config.device.model,
             "x-sysid": self.config.device.sysid,
             "x-ip": advertise_ip,
@@ -743,8 +746,12 @@ class ControlService:
         if site_id:
             # Site sockets never carry the primary console's pending token:
             # x-token comes solely from this site's own management state.
+            site = self.config.sites[site_id]
+            headers["x-adopted"] = "true" if self.store.site_adopted(site_id) else "false"
             site_mgmt = self.store.site_management(site_id) or {}
             if site_mgmt.get("token") and not self.store.site_adopted(site_id):
+                if site_mgmt.get("hosts") != [f"{site.controller_host}:{self.config.controller.control_port}"]:
+                    raise ValueError("Site controller changed during enrollment")
                 headers["x-token"] = str(site_mgmt["token"])
         else:
             token = (self.store.state.get("management") or {}).get("token")
@@ -766,6 +773,7 @@ class ControlService:
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
         )
         self._task = asyncio.create_task(self._run_loop(), name="keystone-control")
+        self.refresh_sites()
 
     async def stop(self) -> None:
         # Invalidate in-flight command mutations before canceling their handlers: a password
@@ -775,7 +783,11 @@ class ControlService:
         async with self._lock:
             self._state_epoch += 1
         self._wake.set()
-        self._wake_all_sites()
+        tasks = list(self._site_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._site_tasks.clear()
         if self._task is not None:
             self._task.cancel()
             await join_cancelled_task(self._task)
@@ -818,46 +830,33 @@ class ControlService:
             except Exception:
                 LOG.exception("PostgreSQL retry task failed during cancellation")
 
-    def _wake_all_sites(self) -> None:
-        for sid in list(self._site_wakes):
-            self._site_wakes[sid].set()
+    def refresh_sites(self, *, reconnect: str | None = None) -> None:
+        """Reconcile remote connections without restarting the primary or siblings."""
+        if self._stopping or self._task is None:
+            return
+        wanted = {
+            sid for sid in self.store.active_site_ids()
+            if sid in self.config.sites and self.config.sites[sid].enabled
+        }
+        for sid, task in self._site_tasks.items():
+            if sid not in wanted or sid == reconnect:
+                task.cancel()
+        for sid in wanted - self._site_tasks.keys():
+            task = asyncio.create_task(self._site_connect(sid), name=f"keystone-site-{sid}")
+            self._site_tasks[sid] = task
+            task.add_done_callback(self._site_finished)
 
-    def _wake_site(self, site_id: str) -> None:
-        self._site_wakes.setdefault(site_id, asyncio.Event()).set()
-
-    async def _wait_site_wake(self, site_id: str) -> None:
-        await self._site_wakes.setdefault(site_id, asyncio.Event()).wait()
-        self._site_wakes[site_id].clear()
-
-    async def _run_until_wake_site(self, coro, site_id: str) -> bool:
-        """Same as _run_until_wake but waits on the per-site wake flag."""
-        task = asyncio.create_task(coro)
-        wake_task = asyncio.create_task(self._wait_site_wake(site_id))
-        try:
-            done, _ = await asyncio.wait({task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
-            if wake_task in done:
-                if not task.done():
-                    task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                return True
-            wake_task.cancel()
-            await asyncio.gather(wake_task, return_exceptions=True)
-            task.result()
-            return False
-        except BaseException:
-            for pending in (task, wake_task):
-                if not pending.done():
-                    pending.cancel()
-            await asyncio.gather(task, wake_task, return_exceptions=True)
-            raise
-
-    async def _drop_site_socket(self, site_id: str) -> None:
-        ws = self._site_ws.pop(site_id, None)
-        if ws is not None and not ws.closed:
-            try:
-                await ws.close()
-            except Exception:
-                LOG.debug("Error closing site control socket", exc_info=True)
+    def _site_finished(self, task: asyncio.Task[None]) -> None:
+        for sid, current in list(self._site_tasks.items()):
+            if current is task:
+                del self._site_tasks[sid]
+                self._site_connected.pop(sid, None)
+                if not task.cancelled() and task.exception() is not None:
+                    LOG.error("Site control task failed for %s", sid, exc_info=task.exception())
+                    return
+                # Re-enable or readopt can arrive before cancellation completes.
+                self.refresh_sites()
+                return
 
     async def _drop_site_sockets(self) -> None:
         for ws in list(self._site_ws.values()):
@@ -868,29 +867,6 @@ class ControlService:
                 LOG.debug("Error closing site control socket", exc_info=True)
         self._site_ws = {}
         self._site_connected = {}
-
-    async def _run_site_connections(self) -> None:
-        """Run one persistent control connection per adopted site concurrently."""
-        live = [sid for sid in self.store.active_site_ids() if sid in self.config.sites]
-        for sid in self.store.active_site_ids():
-            if sid not in self.config.sites:
-                LOG.warning(
-                    "Site %s is adopted in state but not configured in sites.*; "
-                    "no control socket until it is (restart or PUT api/sites)",
-                    sid,
-                )
-        tasks = [asyncio.create_task(self._site_connect(sid)) for sid in live]
-        try:
-            if not tasks:
-                return
-            wake_task = asyncio.create_task(self._wake.wait())
-            await asyncio.wait({wake_task, *tasks}, return_when=asyncio.FIRST_COMPLETED)
-            wake_task.cancel()
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(wake_task, *tasks, return_exceptions=True)
-        finally:
-            await self._drop_site_sockets()
 
     async def _session_for_site(self, site_id: str | None) -> aiohttp.ClientSession:
         """Return the control session pinned to the console that owns this socket.
@@ -948,25 +924,21 @@ class ControlService:
             not self._stopping
             and site_id in self.store.active_site_ids()
             and site_id in self.config.sites
+            and self.config.sites[site_id].enabled
         ):
             failed = False
             try:
-                interrupted = await self._run_until_wake_site(self._connect_once(site_id), site_id)
-                if interrupted:
-                    ws = self._site_ws.get(site_id)
-                    if ws is not None and not ws.closed:
-                        await ws.close()
-                    backoff = 1.0
-                    continue
+                await self._connect_once(site_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 failed = True
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                if not self.store.adopted:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(
                     "Control WSS for site %s failed (%s); retrying in %.0fs",
                     site_id,
-                    self.last_error,
+                    type(exc).__name__,
                     backoff,
                 )
             # Normal completion (e.g. console closed 1000/1001) throttles like
@@ -975,7 +947,6 @@ class ControlService:
             await asyncio.sleep(backoff)
             if failed:
                 backoff = min(30.0, backoff * 2)
-            continue
 
     async def _run_until_wake(self, coro: Coroutine[Any, Any, None]) -> bool:
         """Run a control-socket attempt until it exits or ``_wake`` signals an adoption change."""
@@ -989,7 +960,6 @@ class ControlService:
             if wake_task in done:
                 if not task.done():
                     task.cancel()
-                    await self._drop_site_sockets()
                 (res,) = await asyncio.gather(task, return_exceptions=True)
                 if isinstance(res, BaseException) and not isinstance(
                     res, (asyncio.CancelledError, Exception)
@@ -1015,7 +985,6 @@ class ControlService:
                 ready = (
                     self.store.adopted
                     or bool((self.store.state.get("management") or {}).get("token"))
-                    or self.store.any_site_ready()
                 )
             if not ready:
                 LOG.info(
@@ -1035,18 +1004,7 @@ class ControlService:
                 backoff = 1.0
                 continue
             try:
-                active_sites = self.store.active_site_ids()
-                if self.store.adopted:
-                    interrupted = await self._run_until_wake(self._connect_once())
-                elif active_sites:
-                    interrupted = await self._run_site_connections()
-                    if interrupted:
-                        await self._drop_site_sockets()
-                        self._reannounce = False
-                        backoff = 1.0
-                        continue
-                else:
-                    interrupted = await self._run_until_wake(self._connect_once(None))
+                interrupted = await self._run_until_wake(self._connect_once())
                 if interrupted:
                     self._reannounce = False
                     backoff = 1.0
@@ -1082,7 +1040,8 @@ class ControlService:
         session = await self._session_for_site(site_id)
         async with self._lock:
             headers = self._ws_headers(site_id)
-            self._pending_token = headers.get("x-token")
+            if site_id is None:
+                self._pending_token = headers.get("x-token")
             generation = self._adoption_generation
             epoch = self._state_epoch
 
@@ -1133,7 +1092,9 @@ class ControlService:
                 else:
                     if site_id is not None:
                         self._site_ws[site_id] = ws
-                        self._site_connected[site_id] = True
+                        self._site_connected[site_id] = self.store.site_adopted(site_id)
+                        if not self.store.adopted:
+                            self.last_error = None
                     else:
                         # self._ws / self.connected describe the PRIMARY
                         # console only; site sockets live in _site_ws/_site_connected
@@ -1142,21 +1103,22 @@ class ControlService:
                         self._ws = ws
                         self.connected = True
                         self._connected_at = time.monotonic()
-                    self.last_error = None
-                    self.connections += 1
+                        self.last_error = None
+                        self.connections += 1
             if superseded:
                 await ws.close()
                 return
             try:
                 LOG.info(
                     "Connected control WSS to %s (adopted=%s, subprotocol=%s)",
-                    self.control_url,
-                    self.store.adopted,
+                    ws_target,
+                    headers["x-adopted"],
                     ws.protocol or "device-service",
                 )
 
-                self._time_sync_t0 = now_ms()
-                self._time_sync_id, wire = make_request("timeSync", {"t0": self._time_sync_t0})
+                sync_id, wire = make_request("timeSync", {"t0": now_ms()})
+                if site_id is None:
+                    self._time_sync_id = sync_id
                 await ws.send_bytes(wire)
 
                 async for frame in ws:
@@ -1167,6 +1129,18 @@ class ControlService:
                             LOG.warning("Invalid UCP4 frame: %s", exc)
                             await ws.close(code=1002, message=b"Invalid UCP4 frame")
                             break
+                        if site_id and headers.get("x-token") and msg.header.get("type") == "response":
+                            if msg.header.get("id") == sync_id:
+                                if msg.header.get("errorCode", 0) != 0:
+                                    raise ConnectionError("Site rejected time sync")
+                                async with self._lock:
+                                    if self._site_ws.get(site_id) is not ws or not self.store.confirm_site_adoption(
+                                        site_id, headers["x-token"]
+                                    ):
+                                        return
+                                    self._site_connected[site_id] = True
+                                headers.pop("x-token")
+                            continue
                         if (
                             msg.header.get("type") == "request"
                             and msg.header.get("action") == "factoryReset"
@@ -1232,7 +1206,8 @@ class ControlService:
     ) -> bool:
         msg_type = msg.header.get("type")
         if msg_type == "response":
-            await self._handle_response(msg.header, msg.body, epoch)
+            if site_id is None:
+                await self._handle_response(msg.header, msg.body, epoch)
             return False
         if msg_type != "request":
             LOG.debug("Ignoring UCP4 message type=%r", msg_type)
@@ -1264,7 +1239,7 @@ class ControlService:
             except (aiohttp.ClientError, ConnectionError):
                 LOG.debug("Control reply not delivered: peer closed")
         finally:
-            if action == "factoryReset":
+            if action == "factoryReset" and site_id is None:
                 # Hold the enrollment barrier through the reply attempt; a failed or
                 # superseded reset never reaches this commit flag.
                 self._resetting = False
@@ -1338,7 +1313,11 @@ class ControlService:
         if generation is None:
             generation = self._adoption_generation
         if action == "getInfo":
-            return self.get_info()
+            info = self.get_info()
+            if site_id:
+                info["mac"] = self.config.ai_key_identity(site_id, self.store.mac)
+                info["adopted"] = self.store.site_adopted(site_id)
+            return info
 
         if action == "getTaskQueueInfo":
             return build_task_queue_info(
@@ -1407,6 +1386,11 @@ class ControlService:
                 self._ensure_current(epoch)
                 if generation != self._adoption_generation:
                     raise CommandError(409, "Connection superseded; settings update ignored")
+                if site_id:
+                    settings = self._site_state(site_id, action) or {}
+                    self._set_site_state(site_id, action, {**settings, **body})
+                    self.store.save()
+                    return {}
                 existing = self.store.state.get(action)
                 merged = dict(existing) if isinstance(existing, dict) else {}
                 previous_face = merged.get("enableFaceRecognize")
@@ -1581,9 +1565,6 @@ class ControlService:
             "primary adoption and state kept",
             site_id,
         )
-        wake = self._site_wakes.get(site_id)
-        if wake is not None:
-            wake.set()
 
     async def _factory_reset(self, generation: int | None = None) -> None:
         """Clear adoption state so Protect can adopt this AI Key again after Remove.

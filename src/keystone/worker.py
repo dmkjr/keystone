@@ -3062,7 +3062,7 @@ class WorkerService:
 
     def _controller_headers(self) -> dict[str, str]:
         return {
-            "x-ident": self.store.mac,
+            "x-ident": self.config.ai_key_identity(_JOB_SITE.get(), self.store.mac),
             "x-type": self.config.device.model,
             "x-sysid": self.config.device.sysid,
         }

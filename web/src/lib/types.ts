@@ -14,6 +14,7 @@ export interface ProtectAiSettings {
 }
 
 export interface ControlStatus {
+  sitesConnected?: Record<string, boolean>
   enabled?: boolean
   adopted?: boolean
   connected?: boolean
@@ -385,10 +386,14 @@ export interface FeedEvent {
 }
 
 export interface Site {
+  adopted?: boolean
   id: string
   enabled?: boolean
   controller_host?: string
   controller_ips?: string[]
+  attach_mac?: string
+  topology_locked?: boolean
+  removable?: boolean
   trusted_peers?: string[]
   mask_prefix?: string
   aliases?: string[]

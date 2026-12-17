@@ -37,7 +37,8 @@ export interface KeystoneData {
   live: boolean
   setLive: (live: boolean) => void
   refresh: () => void
-  toggleSite: (id: string, enabled: boolean) => Promise<boolean>
+  saveSite: (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => Promise<void>
+  sitesAuthorized: boolean
   /** Site-admin token from web.admin_token; empty means site writes are off. */
   adminToken: string
   setAdminToken: (token: string) => void
@@ -140,6 +141,7 @@ export function useKeystoneData(): KeystoneData {
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
+  const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
   const demoTick = useRef(0)
@@ -251,7 +253,11 @@ export function useKeystoneData(): KeystoneData {
   else if (!everLoaded) connection = "connecting"
   else connection = "live"
 
+  const [sitesAuthorized, setSitesAuthorized] = useState(false)
+  const [siteRevision, setSiteRevision] = useState(0)
   const setAdminToken = useCallback((next: string) => {
+    setSiteDetails([])
+    setSitesAuthorized(false)
     saveAdminToken(next)
     setAdminTokenState(next.trim())
   }, [])
@@ -268,41 +274,42 @@ export function useKeystoneData(): KeystoneData {
           headers: { "x-token": adminToken },
         })
         if (!res.ok) return
-        const body = (await res.json()) as { sites?: Site[] }
+        const body = (await res.json()) as { sites?: Site[]; authorized?: boolean }
         if (cancelled || !Array.isArray(body.sites)) return
-        setStatus((s) => ({ ...s, sites: body.sites }))
+        setSiteDetails(body.authorized ? body.sites : [])
+        setSitesAuthorized(body.authorized === true)
       } catch {
         // A bad token just leaves the redacted view in place.
       }
     }
-    void load()
+    const timer = window.setTimeout(load, 500)
     return () => {
+      window.clearTimeout(timer)
       cancelled = true
     }
-  }, [pollable, adminToken])
+  }, [pollable, adminToken, siteRevision])
 
-  const toggleSite = useCallback(
-    (id: string, enabled: boolean): Promise<boolean> => {
-      // Send ONLY this site's patch. The dashboard holds the redacted snapshot
-      // (id/enabled/mask_prefix), so echoing the whole map would rewrite every
-      // other site's entry and drop host fields the client never received.
-      // The server requires the admin token for any site write.
-      const headers: Record<string, string> = { "content-type": "application/json" }
-      if (adminToken) headers["x-token"] = adminToken
-      return fetch("api/sites", {
+  const saveSite = useCallback(
+    async (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => {
+      const response = await fetch("api/sites", {
         method: "PUT",
         cache: "no-store",
-        headers,
-        body: JSON.stringify({ sites: { [id]: { enabled } } }),
+        headers: { "content-type": "application/json", "x-token": adminToken },
+        body: JSON.stringify({ sites: { [id]: patch }, operation }),
       })
-        .then((res) => res.ok)
-        .catch(() => false)
+      if (!response.ok) throw new Error(await response.text() || "Site update failed")
+      setSiteRevision((previous) => previous + 1)
+      await poll()
     },
-    [adminToken],
+    [adminToken, poll],
   )
 
+  const details = new Map(siteDetails.map((site) => [site.id, site]))
   return {
-    status,
+    status: siteDetails.length ? {
+      ...status,
+      sites: status.sites?.map((site) => ({ ...details.get(site.id), ...site })),
+    } : status,
     events,
     activity,
     connection,
@@ -313,7 +320,8 @@ export function useKeystoneData(): KeystoneData {
     live,
     setLive,
     refresh: poll,
-    toggleSite,
+    saveSite,
+    sitesAuthorized,
     adminToken,
     setAdminToken,
   }

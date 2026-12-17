@@ -132,9 +132,9 @@ def test_control_mgmt_routes_registered():
         queue_status=lambda: {},
     )
     app = svc.create_mgmt_app()
-    routes = {r.get_info().get("path", "") for r in app.router.resources()}
-    assert "/api/sites/acme/adopt" in routes
-    assert "/api/sites/acme/readopt" in routes
+    routes = {r.canonical for r in app.router.resources()}
+    assert "/api/sites/{site_id}/adopt" in routes
+    assert "/api/sites/{site_id}/readopt" in routes
     assert "/api/adopt" in routes
 
 

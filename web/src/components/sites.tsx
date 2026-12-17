@@ -1,6 +1,6 @@
 import { Globe, Power } from "lucide-react"
 
-import { useState } from "react"
+import { useState, type FormEvent } from "react"
 
 import { siteState } from "@/lib/sites"
 import { SectionHead } from "@/components/services"
@@ -16,26 +16,61 @@ function joinList(values: unknown[] | undefined): string {
 }
 
 
-export function Sites({ sites, connected, canWrite, onToggle, adminToken, onTokenChange }: {
+const topologyInputs = [
+  ["controller_host", "Protect console hostname or IP"],
+  ["controller_ips", "Console IPs"],
+  ["trusted_peers", "Adoption source IPs or CIDRs"],
+  ["aliases", "Protect host aliases"],
+  ["attach_mac", "AI Key discovery MAC"],
+] as const
+
+function listInput(form: FormData, name: string) {
+  return String(form.get(name) ?? "").split(/[\s,]+/).filter(Boolean)
+}
+
+export function Sites({ sites, connected, canWrite, onSave, adminToken, onTokenChange }: {
   sites: Site[]
   connected?: Record<string, boolean>
   canWrite: boolean
-  onToggle: (id: string, enabled: boolean) => Promise<boolean>
+  onSave: (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => Promise<void>
   adminToken: string
   onTokenChange: (token: string) => void
 }) {
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState("")
-  async function toggle(id: string, enabled: boolean) {
+  const [editor, setEditor] = useState<Site | null>(null)
+  const [removing, setRemoving] = useState<string | null>(null)
+
+  async function change(id: string, patch: Partial<Site> | null, operation?: "create" | "edit") {
     if (pending !== null) return
     setPending(id)
     setError("")
     try {
-      if (!(await onToggle(id, enabled))) setError("Site update failed. Check the admin token and server configuration.")
+      await onSave(id, patch, operation)
+      setEditor(null)
+      setRemoving(null)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Site update failed")
     } finally {
       setPending(null)
     }
   }
+
+  function save(event: FormEvent<HTMLFormElement>, site: Site) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const patch: Partial<Site> = { mask_prefix: String(form.get("mask_prefix") ?? "").trim() }
+    if (!site.topology_locked) {
+      patch.controller_host = String(form.get("controller_host") ?? "").trim()
+      patch.controller_ips = listInput(form, "controller_ips")
+      patch.trusted_peers = listInput(form, "trusted_peers")
+      patch.aliases = listInput(form, "aliases")
+      patch.attach_mac = String(form.get("attach_mac") ?? "").trim()
+    }
+    const id = site.id || String(form.get("id") ?? "").trim()
+    void change(id, patch, site.id ? "edit" : "create")
+  }
+
   return (
     <section id="sites" className="scroll-mt-28">
       <SectionHead
@@ -50,8 +85,7 @@ export function Sites({ sites, connected, canWrite, onToggle, adminToken, onToke
             </EmptyMedia>
             <EmptyTitle>No remote sites</EmptyTitle>
             <EmptyDescription>
-              Configure the remote console and its credentials in Keystone’s config.yaml, then restart Keystone.
-              Verify the tunnel and complete adoption in Protect.
+              Authorize site edits to add a remote Protect console.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -94,13 +128,25 @@ export function Sites({ sites, connected, canWrite, onToggle, adminToken, onToke
                       <div className="flex items-center justify-end gap-2">
                         <StatusDot tone={state === "Connected" ? "ok" : "off"} />
                         <span className="text-[13px]">{state}</span>
+                        {canWrite && site.controller_host && (
+                          <Button variant="ghost" size="sm" disabled={pending !== null}
+                            onClick={() => { setEditor(site); setRemoving(null); setError("") }}>
+                            Edit
+                          </Button>
+                        )}
+                        {canWrite && site.removable && (
+                          <Button variant="ghost" size="sm" disabled={pending !== null}
+                            onClick={() => { setRemoving(site.id); setEditor(null); setError("") }}>
+                            Remove
+                          </Button>
+                        )}
                         {canWrite && (
                           <Button
                             variant="ghost"
                             size="sm"
                             className="h-7 gap-1.5 px-2 text-[13px]"
                             disabled={pending !== null}
-                            onClick={() => void toggle(site.id, !enabled)}
+                            onClick={() => void change(site.id, { enabled: !enabled }, "edit")}
                           >
                             <Power className="size-3.5" strokeWidth={1.75} />
                             {pending === site.id ? "Saving…" : enabled ? "Disable" : "Enable"}
@@ -131,10 +177,81 @@ export function Sites({ sites, connected, canWrite, onToggle, adminToken, onToke
         />
         <span className="text-xs text-muted-foreground">
           {adminToken
-            ? "Required for site edits; stored in this browser only."
+            ? "Site edits require a valid token over HTTPS or loopback."
             : "Set web.admin_token on the server, then paste it here to enable site edits."}
         </span>
       </div>
+      {canWrite && (
+        <div className="mt-3 space-y-3">
+          <Button size="sm" disabled={pending !== null}
+            onClick={() => { setEditor({ id: "" }); setRemoving(null); setError("") }}>
+            Add site
+          </Button>
+          {editor && (
+            <form key={editor.id} className="space-y-3 rounded-lg border bg-card p-4"
+              onSubmit={(event) => save(event, editor)}>
+              <h3 className="font-medium">{editor.id ? `Edit ${editor.id}` : "Add a Protect site"}</h3>
+              <p className="text-sm text-muted-foreground">
+                {editor.topology_locked
+                  ? "Topology is locked while adoption is active or when credentials are managed in config.yaml."
+                  : "Enter addresses reachable through your site tunnel. Separate multiple addresses or aliases with commas."}
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {!editor.id && (
+                  <label className="grid gap-1 text-sm">
+                    Site ID
+                    <input name="id" required pattern="[a-z0-9._\-]{1,64}" maxLength={64}
+                      className="rounded-md border bg-background px-2 py-1.5" />
+                  </label>
+                )}
+                {topologyInputs.map(([name, label]) => {
+                  const value = editor[name]
+                  return (
+                    <label key={name} className="grid gap-1 text-sm">
+                      {label}
+                      <input name={name} required={name === "controller_host"} disabled={editor.topology_locked}
+                        defaultValue={Array.isArray(value) ? value.join(", ") : value}
+                        className="rounded-md border bg-background px-2 py-1.5 disabled:opacity-60" />
+                    </label>
+                  )
+                })}
+                <label className="grid gap-1 text-sm">
+                  Camera label prefix
+                  <input name="mask_prefix" maxLength={32} defaultValue={editor.mask_prefix}
+                    className="rounded-md border bg-background px-2 py-1.5" />
+                </label>
+              </div>
+              <div className="flex gap-2">
+                <Button type="submit" size="sm" disabled={pending !== null}>Save site</Button>
+                <Button type="button" size="sm" variant="outline" disabled={pending !== null}
+                  onClick={() => setEditor(null)}>Cancel</Button>
+              </div>
+            </form>
+          )}
+          {removing && (
+            <div className="space-y-2 rounded-lg border bg-card p-4">
+              <p className="text-sm">Remove the saved topology for <strong>{removing}</strong>?</p>
+              <div className="flex gap-2">
+                <Button size="sm" variant="destructive" disabled={pending !== null}
+                  onClick={() => void change(removing, null, "edit")}>Remove site</Button>
+                <Button size="sm" variant="outline" disabled={pending !== null}
+                  onClick={() => setRemoving(null)}>Cancel</Button>
+              </div>
+            </div>
+          )}
+          {sites.some((site) => !site.adopted && site.enabled !== false) && (
+            <details className="text-sm text-muted-foreground">
+              <summary className="cursor-pointer font-medium text-foreground">Adopt a remote AI Key</summary>
+              <ol className="mt-2 list-decimal space-y-1 pl-5">
+                <li>Verify the tunnel routes and the console source IP that Keystone sees. Route the remote console’s adoption and readoption requests to <code>/api/sites/SITE_ID/adopt</code> and <code>/api/sites/SITE_ID/readopt</code> on Keystone.</li>
+                <li>With a discovery MAC configured, run <code>keystone announce --site SITE_ID --target aikey --port UDP_PORT</code> using the site console’s discovery port.</li>
+                <li>In the remote console, open UniFi Protect → UniFi Devices and adopt the AI Key. Connected appears after Keystone verifies the site’s control session.</li>
+              </ol>
+              <p className="mt-2">Configure per-site API keys and TLS fingerprints in <code>config.yaml</code>.</p>
+            </details>
+          )}
+        </div>
+      )}
       {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
     </section>
   )

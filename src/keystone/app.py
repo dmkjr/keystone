@@ -172,6 +172,12 @@ class KeystoneRuntime:
                 cameras[cid] = cam.name
         return cameras
 
+    def _active_site_ids(self) -> set[str]:
+        sites = set(self.store.active_site_ids()) if self.store else set()
+        if self.aiport:
+            sites.update(self.aiport.store.active_site_ids())
+        return sites
+
     def _sites_status(self) -> list[dict[str, Any]]:
         # Keep topology behind the authenticated sites endpoint.
         return [
@@ -609,6 +615,7 @@ class KeystoneRuntime:
                 self._live_activity,
                 config=self.config,
                 on_sites_changed=self.control.refresh_sites if self.control else None,
+                active_site_ids=self._active_site_ids,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
                 external_origin=self.config.web.external_origin,

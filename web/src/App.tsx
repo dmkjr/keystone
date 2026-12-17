@@ -90,8 +90,8 @@ export default function App() {
           <Sites
             sites={status.sites ?? []}
             connected={data.connection === "live" ? status.control?.sitesConnected : undefined}
-            canWrite={data.connection === "live" && Boolean(status.sitesWritable) && Boolean(data.adminToken)}
-            onToggle={data.toggleSite}
+            canWrite={data.connection === "live" && Boolean(status.sitesWritable) && data.sitesAuthorized}
+            onSave={data.saveSite}
             adminToken={data.adminToken}
             onTokenChange={data.setAdminToken}
           />

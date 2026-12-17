@@ -519,9 +519,8 @@ class ControlService:
         app.router.add_post("/api/info", self._http_info)
         app.router.add_post("/api/adopt", self._http_adopt)
         app.router.add_post("/api/readopt", self._http_adopt)
-        for site_id in self.config.sites:
-            app.router.add_post(f"/api/sites/{site_id}/adopt", self._http_adopt)
-            app.router.add_post(f"/api/sites/{site_id}/readopt", self._http_adopt)
+        app.router.add_post("/api/sites/{site_id}/adopt", self._http_adopt)
+        app.router.add_post("/api/sites/{site_id}/readopt", self._http_adopt)
         return app
 
     async def _parse_and_authenticate(
@@ -588,6 +587,7 @@ class ControlService:
     async def _http_adopt(self, request: web.Request) -> web.Response:
         controller = self.config.controller
         site_hint = _site_from_path(request.path)
+        matched_config = self.config.sites.get(site_hint) if site_hint else None
         site_match = await self._match_site(request.remote, site_hint) if site_hint else None
         controller_ips = (
             set()
@@ -671,9 +671,9 @@ class ControlService:
 
             if site_id:
                 site = self.config.sites.get(site_id)
-                if site is None:
+                if site is None or site is not matched_config:
                     return web.json_response(
-                        {"error": "Site not configured in this service run (restart to pick up PUT api/sites)"},
+                        {"error": "Site changed during adoption"},
                         status=409,
                     )
                 site_ips = set(site.controller_ips) or await asyncio.to_thread(

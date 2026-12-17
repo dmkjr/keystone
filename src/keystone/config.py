@@ -1813,7 +1813,7 @@ def merge_site_mappings(base: dict[str, Any], overlay: dict[str, Any]) -> dict[s
         target = merged.setdefault(key, {})
         patch = dict(entry)
         if any(target.get(f) for f in CREDENTIAL_FIELDS):
-            for field_name in ADDRESS_FIELDS:
+            for field_name in (*ADDRESS_FIELDS, "attach_mac"):
                 patch.pop(field_name, None)
         for field_name in CREDENTIAL_FIELDS:
             # Credentials only ever come from the config file.
@@ -1837,7 +1837,7 @@ def sanitize_sites_overlay(base: dict[str, Any], overlay: dict[str, Any]) -> dic
         kept = {k: v for k, v in entry.items() if k not in CREDENTIAL_FIELDS}
         base_entry = base.get(key) if isinstance(base, dict) else None
         if isinstance(base_entry, dict) and any(base_entry.get(f) for f in CREDENTIAL_FIELDS):
-            for field_name in ADDRESS_FIELDS:
+            for field_name in (*ADDRESS_FIELDS, "attach_mac"):
                 kept.pop(field_name, None)
         if kept:
             cleaned[key] = kept

@@ -391,6 +391,9 @@ export interface Site {
   enabled?: boolean
   controller_host?: string
   controller_ips?: string[]
+  attach_mac?: string
+  topology_locked?: boolean
+  removable?: boolean
   trusted_peers?: string[]
   mask_prefix?: string
   aliases?: string[]

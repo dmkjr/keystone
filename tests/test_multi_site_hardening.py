@@ -280,10 +280,10 @@ def test_overlay_absent_leaves_config_sites(tmp_path):
 # ----------------------------------- 6/7. admin token gate + limiter behaviour
 
 
-def _sites_app(cfg: Config):
+def _sites_app(cfg: Config, **kwargs):
     from keystone.web_ui import create_status_app
 
-    return create_status_app(lambda: {}, events_provider=lambda: [], config=cfg)
+    return create_status_app(lambda: {}, events_provider=lambda: [], config=cfg, **kwargs)
 
 
 def _route_handler(app, method: str, path: str):
@@ -1802,3 +1802,44 @@ def test_media_identity_follows_active_site(tmp_path):
     finally:
         _JOB_SITE.reset(token)
     assert worker._controller_headers()["x-ident"] == worker.store.mac
+
+
+async def test_dashboard_site_lifecycle_preserves_active_adoption(tmp_path):
+    from keystone.config import read_sites_overlay
+
+    cfg = Config()
+    cfg.state_dir = tmp_path
+    cfg.web.admin_token = "ADMIN-TOKEN"
+    active = set()
+    app = _sites_app(cfg, active_site_ids=lambda: active)
+    put = _route_handler(app, "PUT", "/api/sites")
+
+    async def save(entry, operation="edit"):
+        req = _sites_req("PUT", "/api/sites", token="ADMIN-TOKEN")
+        req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+            0, result={"operation": operation, "sites": {"remote": entry}}
+        )
+        return await put(req)
+
+    topology = {
+        "controller_host": "console.example",
+        "trusted_peers": ["192.0.2.1"],
+    }
+    assert (await save(topology, "create")).status == 200
+    assert cfg.sites["remote"].trusted_peers == ["192.0.2.1/32"]
+    with pytest.raises(web.HTTPConflict):
+        await save(topology, "create")
+    with pytest.raises(web.HTTPBadRequest):
+        await save({"trusted_peers": ["0.0.0.0/0"]})
+    with pytest.raises(web.HTTPBadRequest):
+        await save({"controller_host": "https://console.example"})
+    active.add("remote")
+    with pytest.raises(web.HTTPConflict):
+        await save({"controller_host": "other.example"})
+    with pytest.raises(web.HTTPConflict):
+        await save(None)
+    assert (await save({"mask_prefix": "Remote"})).status == 200
+    active.clear()
+    assert (await save(None)).status == 200
+    assert not cfg.sites
+    assert not read_sites_overlay(cfg.state_dir)

@@ -324,6 +324,44 @@ def object_meta(tracker, ts, kind=None, confidence=0.9):
     return {"ts": ts, "roi": roi}
 
 
+async def test_face_timing_prefers_face_over_person_and_reuses_cached_frames(worker):
+    worker.faces = SimpleNamespace(ready=True, analyze_frames=AsyncMock())
+    worker.config.faces.max_frames = 3
+    body = {"faceMeta": [object_meta(1, 2000), object_meta(2, 2000)]}
+    frames = {1100: b"person", 1500: b"cached"}
+    priority = await worker._add_face_frames(
+        body, frames, b"clip", event_bounds=(1000, 3000), clip_bounds=(1000, 3000),
+        deadline=time.monotonic() + 5,
+    )
+    worker._extract_frame.assert_awaited_once_with(b"clip", 1.0)
+    await worker._scan_faces(body, frames, clip_start=1000, clip_end=3000, priority_ts=[*priority, 1100])
+    assert [ts for ts, _, _ in worker.faces.analyze_frames.await_args.args[0]] == [2000, 1100, 1500]
+
+
+async def test_face_timing_skips_late_frames_and_recovers_nearby(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    clip = MediaClip(b"clip")
+    clip.lead_s = -0.75
+    body = {"faceMeta": [object_meta(1, 1500), object_meta(2, 2500)]}
+    worker._extract_frame.side_effect = [RuntimeError("decode failed"), b"nearby"]
+    frames = {}
+    await worker._add_face_frames(
+        body, frames, clip, event_bounds=(1000, 2600), clip_bounds=(1000, 3000),
+        deadline=time.monotonic() + 5,
+    )
+    assert frames == {2000: b"nearby"}
+    assert worker._extract_frame.await_args_list == [call(clip, 1.5), call(clip, 1.0)]
+
+
+async def test_face_timing_does_not_seek_after_deadline(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    await worker._add_face_frames(
+        {"faceMeta": [object_meta(1, 1500)]}, {}, b"clip", event_bounds=(1000, 2000),
+        clip_bounds=(1000, 2000), deadline=time.monotonic() - 1,
+    )
+    worker._extract_frame.assert_not_awaited()
+
+
 def export_window(url):
     query = parse_qs(urlsplit(url).query)
     assert query["format"] == ["mp4"]

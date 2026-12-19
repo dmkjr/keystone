@@ -2425,6 +2425,42 @@ class WorkerService:
         result.tags = [t for t in result.tags if t.lower() not in known_lower]
         return result
 
+    async def _add_face_frames(
+        self, body: dict[str, Any], frames: dict[int, bytes], clip: bytes, *,
+        event_bounds: tuple[int, int], clip_bounds: tuple[int, int], deadline: float,
+    ) -> list[int]:
+        """Prefer Protect's face times, then fill spare scan slots near those times."""
+        if not self.faces_active:
+            return []
+        limit = max(1, self.config.faces.max_frames)
+        targets = list(dict.fromkeys(
+            ts for ts, _, _, kind in collect_person_boxes(body, *event_bounds) if kind == "face"
+        ))[:limit]
+        start, end = clip_bounds
+        attempted = set(frames)
+        for offset in (0, 500, -500):
+            for target in targets:
+                ts = target + offset
+                if offset and len(frames) >= limit:
+                    return targets
+                if ts in attempted or not (start <= ts <= end and event_bounds[0] <= ts <= event_bounds[1]):
+                    continue
+                attempted.add(ts)
+                if self._clip_frame_ts(clip, start, ts) != ts:
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return targets
+                try:
+                    async with asyncio.timeout(remaining):
+                        frame = await self._extract_frame(clip, (ts - start) / 1000)
+                except (OSError, RuntimeError, TimeoutError):
+                    LOG.warning("Skipping unavailable face frame event=%s ts=%d", body.get("event"), ts)
+                    continue
+                if not isinstance(frame, _EndOfClipFrame):
+                    frames[ts] = frame
+        return targets
+
     async def _scan_faces(
         self,
         body: dict[str, Any],
@@ -4499,13 +4535,17 @@ class WorkerService:
             ts: frame for source in (cached_frames, extra_frames) for ts, frame in source.items()
             if start_ms <= ts <= end_ms
         }
+        face_ts = await self._add_face_frames(
+            body, face_frames, mp4_bytes, event_bounds=(start_ms, end_ms),
+            clip_bounds=(clip_start, clip_end), deadline=extra_deadline,
+        )
         person_target_ts = [ts for _tr, ts, _r, kind in targets if kind == "person"]
         face_result = await self._scan_faces(
             body,
             face_frames,
             clip_start=start_ms,
             clip_end=end_ms,
-            priority_ts=[*person_target_ts, *caption_ts],
+            priority_ts=[*face_ts, *person_target_ts, *caption_ts],
         )
         self._log_face_result(event_id, camera_id, face_result)
         t_lpr_start = time.monotonic()

@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.20
+
+### Changelog
+
+- Native Protect face snapshots now prefer comparable direct gallery matches, with a bounded AI Port retry, and exact face timestamps outside the main caption clip are recovered within the existing export deadline. Recognition thresholds, galleries and settings are unchanged.
+- **Captain commits:** captain-fix: release 0.1.20 (version + changelog).
+
 ## 0.1.19
 
 ### Changelog

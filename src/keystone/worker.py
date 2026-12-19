@@ -2433,6 +2433,7 @@ class WorkerService:
     async def _add_face_frames(
         self, body: dict[str, Any], frames: dict[int, bytes], clip: bytes, *,
         event_bounds: tuple[int, int], clip_bounds: tuple[int, int], deadline: float,
+        base_media_url: str = "", event_id: str = "",
     ) -> list[int]:
         """Prefer Protect's face times, then fill spare scan slots near those times."""
         if not self.faces_active:
@@ -2442,6 +2443,14 @@ class WorkerService:
             ts for ts, _, _, kind in collect_person_boxes(body, *event_bounds) if kind == "face"
         ))[:limit]
         start, end = clip_bounds
+        # The main export can end before a face appears. Reuse caption/index
+        # frames first, then recover only missing exact times under the shared deadline.
+        outside = [ts for ts in targets if ts not in frames and not start <= ts <= end]
+        if outside and base_media_url and time.monotonic() < deadline:
+            frames.update(await self._fetch_extra_frames(
+                base_media_url, outside, event_id, deadline=deadline, purpose="face",
+                bounds=event_bounds, detail_times=frozenset(outside),
+            ))
         attempted = set(frames)
         for offset in (0, 500, -500):
             for target in targets:
@@ -4543,6 +4552,7 @@ class WorkerService:
         face_ts = await self._add_face_frames(
             body, face_frames, mp4_bytes, event_bounds=(start_ms, end_ms),
             clip_bounds=(clip_start, clip_end), deadline=extra_deadline,
+            base_media_url=base_media_url, event_id=event_id,
         )
         person_target_ts = [ts for _tr, ts, _r, kind in targets if kind == "person"]
         face_result = await self._scan_faces(

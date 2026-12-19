@@ -353,6 +353,49 @@ async def test_face_timing_skips_late_frames_and_recovers_nearby(worker):
     assert worker._extract_frame.await_args_list == [call(clip, 1.5), call(clip, 1.0)]
 
 
+async def test_face_timing_recovers_late_face_outside_caption_window(worker):
+    worker.faces = SimpleNamespace(ready=True, analyze_frames=AsyncMock())
+    worker.config.faces.max_frames = 2
+    end = EXPORT_START + 65_033
+    target = end - 3046
+    body = {"faceMeta": [object_meta(1, target), object_meta(2, end + 100)]}
+    frames = {EXPORT_START: b"caption", EXPORT_START + 1: b"person"}
+    worker._fetch_bytes.return_value = MediaClip(b"late")
+    worker._extract_frame.return_value = b"face"
+    priority = await worker._add_face_frames(
+        body, frames, b"main", event_bounds=(EXPORT_START, end),
+        clip_bounds=(EXPORT_START, EXPORT_START + 15_000), deadline=time.monotonic() + 5,
+        base_media_url=EXPORT_URL, event_id="event",
+    )
+    assert priority == [target]
+    assert export_window(worker._fetch_bytes.await_args.args[0]) == (target - 500, target + 500)
+    worker._extract_frame.assert_awaited_once_with(b"late", 0.5)
+    await worker._scan_faces(body, frames, clip_start=EXPORT_START, clip_end=end, priority_ts=priority)
+    assert [(ts, img) for ts, img, _ in worker.faces.analyze_frames.await_args.args[0]] == [
+        (target, b"face"), (EXPORT_START, b"caption"),
+    ]
+
+
+async def test_face_timing_reuses_export_and_skips_expired_or_late_slice(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    end = EXPORT_START + 30000
+    target = end - 150
+    body = {"faceMeta": [object_meta(1, target)]}
+    kwargs = dict(event_bounds=(EXPORT_START, end), clip_bounds=(EXPORT_START, EXPORT_START + 15000),
+                  base_media_url=EXPORT_URL, event_id="event")
+    await worker._add_face_frames(body, {target: b"cached"}, b"main", deadline=time.monotonic() + 5, **kwargs)
+    await worker._add_face_frames(body, {}, b"main", deadline=time.monotonic() - 1, **kwargs)
+    worker._fetch_bytes.assert_not_awaited()
+    clip = MediaClip(b"late")
+    clip.lead_s = -0.7
+    worker._fetch_bytes.return_value = clip
+    frames = {}
+    await worker._add_face_frames(body, frames, b"main", deadline=time.monotonic() + 5, **kwargs)
+    assert export_window(worker._fetch_bytes.await_args.args[0]) == (target - 500, end)
+    assert not frames
+    worker._extract_frame.assert_not_awaited()
+
+
 async def test_face_timing_does_not_seek_after_deadline(worker):
     worker.faces = SimpleNamespace(ready=True)
     await worker._add_face_frames(

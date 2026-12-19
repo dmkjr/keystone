@@ -2,6 +2,14 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.17
+
+### Changelog
+
+- Face recognition now uses the actual decoded frame times and the secondary frames already available from an event export, keeping scans inside the event bounds. The existing face gallery and match thresholds are unchanged.
+- Includes upstream through eda5569 (#471).
+- **Captain commits:** captain-fix: refresh from upstream/main (config.py redaction conflict resolved to upstream); merge fix/keystone-face-evidence; release 0.1.17 (version + changelog).
+
 ## 0.1.16
 
 ### Changelog

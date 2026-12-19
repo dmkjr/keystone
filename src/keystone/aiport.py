@@ -4203,8 +4203,9 @@ class AiPortService:
             return None
         if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
             return None
-        if not cam.tracker.needs_face_scan():
-            return None  # every visible person already has a sharp frontal face this event
+        gallery = getattr(recognizer, "gallery", None)
+        if not cam.tracker.needs_face_scan(has_gallery=bool(gallery and gallery.people)):
+            return None
         cam.last_face_scan = now_mono
         cam.last_face_scan_frame = cam.frames_analyzed
         rotations = self._camera_face_scan_rotations(cam.device_id)

@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.18
+
+### Changelog
+
+- Face recognition now prioritizes Protect's face timestamps and samples nearby frames within the existing clip, scan limit and time budget. Thresholds, galleries and configuration are unchanged.
+- **Captain commits:** captain-fix: release 0.1.18 (version + changelog).
+
 ## 0.1.17
 
 ### Changelog

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.18
+
+- Runs Keystone 0.1.18. See its [release notes](https://github.com/seeARMS/keystone/releases/tag/v0.1.18).
+
 ## 0.1.17
 
 - Runs Keystone 0.1.17. See its [release notes](https://github.com/seeARMS/keystone/releases/tag/v0.1.17).

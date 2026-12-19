@@ -4493,15 +4493,19 @@ class WorkerService:
             # A late clip can put a different frame at the requested time in frame_cache.
             animal_results = self._shadow_animals(body, cached_frames | extra_frames)
 
-        # Local face recognition on full-resolution frames: Protect's best person thumbnails
-        # first (usually the clearest face), then the VLM motion frames.
+        # Use actual capture times and include person frames from secondary exports.
+        # Keep the scan inside this event, even when the recorder returns extra lead.
+        face_frames = {
+            ts: frame for source in (cached_frames, extra_frames) for ts, frame in source.items()
+            if start_ms <= ts <= end_ms
+        }
         person_target_ts = [ts for _tr, ts, _r, kind in targets if kind == "person"]
         face_result = await self._scan_faces(
             body,
-            frame_cache,
-            clip_start=clip_start,
-            clip_end=clip_end,
-            priority_ts=[*person_target_ts, *chosen],
+            face_frames,
+            clip_start=start_ms,
+            clip_end=end_ms,
+            priority_ts=[*person_target_ts, *caption_ts],
         )
         self._log_face_result(event_id, camera_id, face_result)
         t_lpr_start = time.monotonic()

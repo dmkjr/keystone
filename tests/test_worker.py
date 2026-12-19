@@ -281,6 +281,7 @@ async def test_caption_frames_span_distant_detections(worker, long_recognize_eve
     ]
     worker._extract_frame.side_effect = lambda clip, _: clip
 
+    worker._scan_faces = AsyncMock(return_value=None)
     await execute(worker, "recognizeKeyFrames", body)
 
     assert [export_window(c.args[0]) for c in worker._fetch_bytes.await_args_list] == [
@@ -290,10 +291,30 @@ async def test_caption_frames_span_distant_detections(worker, long_recognize_eve
     ]
     frames = [b"main", b"last person"] if fail_first_extra else [b"main", b"first person", b"last person"]
     offsets = [0.0, 29.599] if fail_first_extra else [0.0, 25.607, 29.599]
+    scan = worker._scan_faces.await_args
+    expected = {start + round(t * 1000): frame for t, frame in zip(offsets, frames, strict=True)}
+    if worker.config.embeddings.enabled:
+        expected.update({start + t: b"main" for t in (2000, 4000, 7290)})
+    assert scan.args[1] == expected
+    assert (scan.kwargs["clip_start"], scan.kwargs["clip_end"]) == (start, start + 30_000)
     assert worker.vision.describe.await_args.args[0] == frames
     assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == offsets
     if worker.config.embeddings.enabled:
         assert {c.args[0] for c in worker.embedder.embed_image_crops.await_args_list} >= set(frames)
+
+
+async def test_face_scan_uses_actual_first_frame_for_late_recording(worker, long_recognize_event):
+    worker.config.embeddings.enabled = False
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["keyMoments"] = [EXPORT_START + 1000]
+    body["thumbnailMeta"] = [object_meta(1, EXPORT_START + 1000, "person")]
+    clip = MediaClip(b"video")
+    clip.lead_s = -3.0
+    worker._fetch_bytes.return_value = clip
+    worker._scan_faces = AsyncMock(return_value=None)
+    await execute(worker, "recognizeKeyFrames", body)
+    assert list(worker._scan_faces.await_args.args[1]) == [EXPORT_START + 3000]
 
 
 def object_meta(tracker, ts, kind=None, confidence=0.9):

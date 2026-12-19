@@ -3,6 +3,7 @@ injection and cross-camera identity propagation. Uses synthetic data only (no re
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import math
@@ -973,6 +974,81 @@ def test_propagation_requires_margin_over_other_people(worker_env):
         camera_id="kitchen", start_ms=now_ms + 20_000, end_ms=now_ms + 23_000,
         queries=[(None, _clip_vec(1.0))], person_trackers=1, face_result=None,
     ) is None
+
+
+async def test_later_caption_preserves_event_name_without_reidentifying_subject(worker_env):
+    worker, recognizer, vision, _, notifier, posted = worker_env
+    recognizer.script = [_faces_result("Alice"), _faces_result(unknown=1), _faces_result()]
+    worker.config.vision.cross_camera_context_seconds = 0
+    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    assert posted[-1]["description"] == "Alice walks to the door."
+    vision.reply = "Another person arrives."
+    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_020_000))
+    assert posted[-1]["description"] == "Another person arrives. Alice was identified in this event."
+    assert worker.recent_events[0]["description"] == posted[-1]["description"]
+    assert notifier.calls[-1]["description"] == posted[-1]["description"]
+    assert not notifier.calls[-1]["identities"]
+    assert not vision.calls[-1]["people"]
+    await worker._run_recognize_keyframes(_job("doorbell", "ev2", 1_040_000))
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_caption_name_is_scoped_to_site_camera_and_current_gallery(worker_env):
+    worker, recognizer, _, _, _, posted = worker_env
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+    await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    assert "Alice" in posted[-1]["description"]
+    job.site_id = "other"
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+    job.site_id = None
+    await worker._post_caption(job, payload | {"cameraId": "other"}, [], None)
+    assert "Alice" not in posted[-1]["description"]
+    recognizer.gallery.people.pop("Alice")
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_failed_or_skipped_caption_cannot_seed_event_names(worker_env):
+    worker, _, _, _, _, posted = worker_env
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+    send = worker._post_ram_callback
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("delivery failed")
+
+    worker._post_ram_callback = fail
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    worker._post_ram_callback = send
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+    job.caption_skipped = True
+    await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_overlapping_caption_callbacks_keep_first_name(worker_env):
+    worker, _, _, _, _, posted = worker_env
+    started, finish = asyncio.Event(), asyncio.Event()
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+
+    async def blocked(url, body):
+        started.set()
+        await finish.wait()
+        posted.append(body)
+
+    worker._post_ram_callback = blocked
+    first = asyncio.create_task(worker._post_caption(job, payload.copy(), [], _faces_result("Alice")))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(worker._post_caption(job, payload.copy(), [], None))
+    await asyncio.sleep(0)
+    finish.set()
+    await asyncio.gather(first, second)
+    assert [p["description"].count("Alice") for p in posted] == [1, 1]
 
 
 async def test_on_demand_summary_reuses_event_identities(worker_env):

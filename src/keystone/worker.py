@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import weakref
 from collections import Counter, OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
@@ -1699,6 +1700,10 @@ class WorkerService:
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=96)
         self._episode_seq = itertools.count(1)
+        self._caption_names: OrderedDict[tuple[str | None, str, str], tuple[str, ...]] = OrderedDict()
+        self._caption_locks: weakref.WeakValueDictionary[tuple[str | None, str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
     @asynccontextmanager
@@ -5131,8 +5136,9 @@ class WorkerService:
         if self.frame_cache is not None:
             self._cache_event_frames(job, cached_frames | extra_frames)
         delivered = await self._deliver_event_caption(
-            job, self._post_caption(job, ram_payload, animal_results, snapshot_images, extra_parts)
+            job, self._post_caption(job, ram_payload, animal_results, face_result, snapshot_images, extra_parts)
         )
+        vlm_result.description = ram_payload["description"]
         if delivered and indexed_objects and self.on_indexed_delivery is not None:
             self.on_indexed_delivery(time.monotonic())
         if LOG.isEnabledFor(logging.DEBUG):
@@ -5238,6 +5244,42 @@ class WorkerService:
             self._shadow_animals(body, cached_frames | extra_frames)
 
     async def _post_caption(
+        self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],
+        face_result: FaceEventResult | None,
+        images: list[tuple[str, bytes]] | None = None, extra_parts: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        # Protect replaces the event description on each callback. Serialize only
+        # competing deliveries for this event, after inference and before retries.
+        key = (job.site_id, payload["cameraId"], payload["eventId"])
+        async with self._caption_locks.setdefault(key, asyncio.Lock()):
+            names: tuple[str, ...] = ()
+            if self.faces_active and not job.caption_skipped and all(key[1:]) and self.vision.enabled:
+                assert self.faces is not None
+                enrolled = set(self.faces.gallery.names)
+                direct = [m.name for m in face_result.matches] if face_result else []
+                names = tuple(dict.fromkeys(
+                    name for name in (*self._caption_names.get(key, ()), *direct) if name in enrolled
+                ))
+                # A prior sighting is event context, never evidence about the
+                # current subject. Keep it out of prompts and propagation.
+                text = payload["description"]
+                missing = [name for name in names if not name_mentioned(text, name)]
+                if missing:
+                    if self.config.vision.localized_description_language:
+                        suffix = "(" + ", ".join(missing) + ")"
+                    else:
+                        suffix = " ".join(f"{name} was identified in this event." for name in missing)
+                    payload["description"] = f"{text} {suffix}".strip()
+            await self._send_caption(job, payload, results, images, extra_parts)
+            if names:
+                self._caption_names[key] = names
+                self._caption_names.move_to_end(key)
+                while len(self._caption_names) > 256:
+                    self._caption_names.popitem(last=False)
+            else:
+                self._caption_names.pop(key, None)
+
+    async def _send_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],
         images: list[tuple[str, bytes]] | None = None, extra_parts: dict[str, dict[str, Any]] | None = None,
     ) -> None:
@@ -5485,7 +5527,8 @@ class WorkerService:
             "preProcessMs": 0,
             "timeElapsedMs": elapsed_ms,
         }
-        delivered = await self._deliver_event_caption(job, self._post_caption(job, payload, animal_results))
+        delivered = await self._deliver_event_caption(job, self._post_caption(job, payload, animal_results, face_result))
+        vlm_result.description = payload["description"]
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, payload, delivered)
         if skip_reason is None:

@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.21
+
+### Changelog
+
+- Upstream refresh: caption performance work (#490, #491, #492), per-camera allowlist (#489), a CUDA track for older GPUs (#474), AI Port relay restart when the first video keyframe never arrives (#498) and an animal match staleness fix (#468). Multi-site behavior is preserved.
+- **Captain commits:** captain-fix: release 0.1.21 (version + changelog).
+
 ## 0.1.20
 
 ### Changelog

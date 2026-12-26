@@ -2,6 +2,14 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.22
+
+### Changelog
+
+- New Training page: teach local models for vehicles, animals, packages and people from Protect event photos, with trial and live modes. It collects nothing until `web.admin_token` is set.
+- New People page that names faces into the existing gallery.
+- Upstream refresh through #529, including AI Port and worker fixes. Multi-site behavior is preserved.
+
 ## 0.1.21
 
 ### Changelog

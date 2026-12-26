@@ -92,6 +92,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
+| `/api/training`, `/api/training/photos` | [Training](/docs/features/training/) data. Always requires `web.admin_token` in `x-token`, over HTTPS or loopback |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 
@@ -270,7 +271,7 @@ Webhooks and MQTT messages share these JSON fields. Webhooks can also include a 
 | `perception` | The structured perception result for a captioned event (see below). Omitted when the caption was skipped. |
 | `thumbnail` | Optional JPEG data URL (`data:image/jpeg;base64,...`) from the middle of the selected event frames. Only webhooks include it. Keystone omits the image if it cannot encode it within 32 KiB or if adding it would make the JSON body exceed 56 KiB. |
 
-Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) or `propagated` (carried over from a recent sighting on another camera). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
+Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) `propagated` (carried over from a recent sighting on another camera) or `trained` (a live [trained model](/docs/features/training/)). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
 
 #### Structured perception [#perception]
 

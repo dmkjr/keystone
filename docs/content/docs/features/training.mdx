@@ -1,0 +1,70 @@
+---
+title: Train your own models
+description: Teach Keystone to recognize your own vehicles, pets, packages and people from photos your cameras took, on your own server.
+icon: GraduationCap
+---
+
+Protect can tell you that a vehicle arrived. Training lets Keystone tell you that it was *your* truck. You sort photos from your own cameras in the dashboard, press **Train**, and Keystone adds the name to new event descriptions in Protect.
+
+Training runs on the Keystone server and takes a few seconds. No photos are uploaded to a cloud service.
+
+## Turn it on [#turn-on]
+
+Training is on by default, but collects nothing until the dashboard has an admin token:
+
+```yaml title="config.yaml"
+web:
+  admin_token: "choose-a-long-random-secret"
+  use_tls: true        # needed unless you open the dashboard on the server itself
+```
+
+It also needs Find Anything's CLIP embeddings (`embeddings.enabled: true`, `backend: clip`). Restart Keystone, open the dashboard and select **Training**. Photos appear as new events arrive.
+
+<Callout type="warn" title="Photos of people">
+
+Training stores crops of people, faces, vehicles, animals and packages. Only someone with the admin token can see them. You are responsible for following local privacy and biometric laws.
+
+</Callout>
+
+## Teach a model [#models]
+
+1. Select **New model**. Choose what it looks at, then list the names to learn, such as `Pool truck` and `Mail van`.
+2. Under **To review**, select photos of the same thing and choose its name. Shift-click selects a range, and **Find similar** brings matching photos forward. Number keys work too.
+3. Put photos of other things under **Something else**. This is what stops a model from naming every truck as yours.
+4. Select **Train** once each name has at least 5 photos from 3 separate visits. Around 25 photos per name, in different light and from different cameras, works noticeably better.
+
+A trained model starts in **Trial**. It shows its guesses in the dashboard and Protect sees nothing. When the guesses look right, choose **Live**.
+
+| Mode | What happens |
+| --- | --- |
+| **Off** | New events are not checked. |
+| **Trial** | Guesses appear in the dashboard only. |
+| **Live** | Names are added to event descriptions, such as *"A truck parks in the driveway. Recognized: Pool truck."*, and to [notifications](/docs/features/dashboard-and-integrations/#payload). |
+
+### Read the results [#results]
+
+After training, Keystone reports how many photos it named correctly. Each photo is tested by a model that never saw it, or any other photo from the same visit.
+
+- **How sure before it names something** trades missed names for wrong ones. The numbers change as you move it.
+- **Got wrong** lists the photos the test missed. Correct any wrong labels, or add more photos like them, then train again.
+- **To review** sorts by **Most useful to label first**, which shows the photos the model is least sure of.
+- **Earlier versions** lets you return to one of the last five versions.
+
+## Name people [#people]
+
+With [face recognition](/docs/features/face-recognition/) on, **People** shows clear faces from recent events. Select the faces of one person and enter their name. The photos join the [local face gallery](/docs/features/face-recognition/#face-gallery) and work right away, with no training step.
+
+If two entries look like the same person, Keystone offers to merge them. Duplicates matter: Keystone names a face only when one person clearly fits best, so two entries for one person can stop both from matching.
+
+A model that looks at **People by appearance** learns clothing and build, not identity. Use it for uniforms, such as a delivery driver.
+
+## Limits [#limits]
+
+- Training names things your cameras already detect. It does not teach a camera to detect a new kind of object.
+- Look-alikes are hard. Two identical white vans need a [license plate](/docs/features/license-plates/) to tell them apart.
+- A changed embedding model pauses trained models. Your labels are kept. Select **Train** again.
+- With several [sites](/docs/networking/ports-and-vlans/), each model belongs to one site, and photos never cross between them. Face photos are offered from the primary console only.
+
+## Storage [#storage]
+
+Photos and models are stored in `<state_dir>/training/`, readable only by the Keystone user. Photos you have not labeled are deleted after `training.sample_days`. Labeled photos stay until you remove them. See [`training`](/docs/reference/configuration/models-and-hardware/#training).

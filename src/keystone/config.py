@@ -466,6 +466,15 @@ class AnimalReidConfig:
 
 
 @dataclass
+class TrainingConfig:
+    """Teach Keystone from the dashboard. Collects nothing until web.admin_token is set."""
+
+    enabled: bool = True
+    sample_days: int = 30
+    sample_limit: int = 5000  # Unlabelled photos kept for review; labelled photos stay until removed
+
+
+@dataclass
 class FacesConfig:
     """Local face detection and recognition against a known-faces gallery."""
 
@@ -771,6 +780,7 @@ class Config:
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     animal_reid: AnimalReidConfig = field(default_factory=AnimalReidConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
@@ -1183,6 +1193,26 @@ class Config:
         self.validate_aiport_animals()
         self.validate_aiport_package()
         self.validate_enhance()
+        self.validate_training()
+
+    def validate_training(self) -> None:
+        """Normalize and validate training.* settings."""
+        cfg = self.training
+        if isinstance(cfg.enabled, str):
+            cfg.enabled = _as_bool(cfg.enabled)
+        for key, high in (("sample_days", 365), ("sample_limit", 50_000)):
+            value = int(getattr(cfg, key))
+            if not 1 <= value <= high:
+                raise ValueError(f"training.{key} must be between 1 and {high}")
+            setattr(cfg, key, value)
+
+    @property
+    def training_active(self) -> bool:
+        """Teaching needs CLIP embeddings and a dashboard that can check who is asking."""
+        return bool(
+            self.training.enabled and self.device.enabled and self.web.enabled and self.web.admin_token
+            and self.embeddings.enabled and self.embeddings.backend.strip().lower() == "clip"
+        )
 
     def validate_aiport_audio(self) -> None:
         """Normalize and validate aiport.audio_vad_*, audio_alarms_*, and flv_audio_header_timeout."""
@@ -2170,6 +2200,9 @@ def load_config(
             "retroactive_batch_delay_ms",
             int,
         ),
+        ("TRAINING_ENABLED", cfg.training, "enabled", _as_bool),
+        ("TRAINING_SAMPLE_DAYS", cfg.training, "sample_days", int),
+        ("TRAINING_SAMPLE_LIMIT", cfg.training, "sample_limit", int),
         ("FACES_ENABLED", cfg.faces, "enabled", _as_bool),
         ("FACES_GALLERY_DIR", cfg.faces, "gallery_dir", str),
         ("FACES_MODEL_DIR", cfg.faces, "model_dir", str),

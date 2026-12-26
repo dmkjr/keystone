@@ -85,6 +85,16 @@ Back up `animals.sqlite3` with the service stopped or via SQLite backup. It cont
 
 Set positive integers `animal_reid.review_days` (default 30) and `animal_reid.review_limit` (default 500) for temporary crops and embeddings. The earlier limit wins. Cleanup runs hourly while the dashboard is enabled and on new detections. Crops are limited to 4 MiB each. Reviewed metadata stays for statistics. Up to 100 confirmed foreign crops and vectors are retained separately for evaluation until reclassified. Confirmed references persist until explicitly removed. SQLite reuses freed space.
 
+## training [#training]
+
+[Training](/docs/features/training/) in the dashboard. It collects nothing until `web.admin_token` is set, and needs CLIP embeddings.
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `KEYSTONE_TRAINING_ENABLED` | Offer training and collect photos to label |
+| `sample_days` | `30` | `KEYSTONE_TRAINING_SAMPLE_DAYS` | Days to keep photos you have not labeled (1–365) |
+| `sample_limit` | `5000` | `KEYSTONE_TRAINING_SAMPLE_LIMIT` | Most unlabeled photos to keep (1–50000) |
+
 ## faces [#faces]
 
 Local face recognition, off by default. Gallery layout: `<gallery_dir>/<Person Name>/*.jpg|png|webp` (5–10 clear photos each; `chmod 700`). See [Face recognition](/docs/features/face-recognition/) and [Face gallery](/docs/features/face-recognition/#face-gallery).

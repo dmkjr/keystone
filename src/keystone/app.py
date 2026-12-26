@@ -46,6 +46,7 @@ from .tls import (
     format_endpoint,
     load_or_pin_fingerprint,
 )
+from .training import Trainer
 from .vlm import VisionClient
 from .web_ui import create_status_app
 from .worker import ACTIVITY_MAX_ITEMS, WorkerService
@@ -120,6 +121,7 @@ class KeystoneRuntime:
 
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
+        self.trainer: Trainer | None = None
         self.search: SearchService | None = None
         self.search_db = SearchDbMonitor(self.config)
         self._stopping = False
@@ -236,6 +238,7 @@ class KeystoneRuntime:
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "animalReview": animals is not None,
+            "training": self.trainer.status() if self.trainer else {"enabled": False},
             "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
@@ -501,6 +504,12 @@ class KeystoneRuntime:
             assert self.vision is not None
             assert self.embedder is not None
             assert client_ssl is not None
+            if self.config.training_active:
+                self.trainer = Trainer(self.config, self.embedder, self.faces)
+                try:
+                    await asyncio.to_thread(self.trainer.reload)
+                except Exception as exc:
+                    LOG.warning("Trained models unavailable (%s)", type(exc).__name__)
             self.worker = WorkerService(
                 self.config,
                 self.store,
@@ -520,6 +529,7 @@ class KeystoneRuntime:
                 on_indexed_delivery=(
                     self.search_db.record_indexed_delivery if self.search_db.monitored else None
                 ),
+                trainer=self.trainer,
             )
             self.search = SearchService(
                 self.config,
@@ -626,6 +636,7 @@ class KeystoneRuntime:
                 ),
                 ffmpeg=self.config.ffmpeg_path,
                 animal_shadow=self.worker.animal_reid if self.worker else None,
+                trainer=self.trainer,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
             )

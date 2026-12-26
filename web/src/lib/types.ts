@@ -310,6 +310,7 @@ export interface KeystoneStatus {
   controllerHost?: string
   sites?: Site[]
   sitesWritable?: boolean
+  training?: { enabled: boolean; training?: boolean; liveModels?: number; trialModels?: number; lastError?: string | null }
   cameras?: Record<string, string | { name?: string }>
   acceleration?: AccelerationStatus
   control?: ControlStatus

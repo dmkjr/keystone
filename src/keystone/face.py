@@ -1785,6 +1785,11 @@ class FaceGallery:
         self.last_error: str | None = None
         self._names_pattern: re.Pattern[str] | None = None
 
+    @property
+    def lock(self) -> threading.RLock:
+        """Hold while changing several gallery files, so no sync reads them half done."""
+        return self._lock
+
     # -- persistence ---------------------------------------------------------------
 
     def _load_cache(self) -> dict[str, dict[str, Any]]:
@@ -2000,6 +2005,14 @@ class FaceGallery:
         }
 
 
+def accepted_margin(scores: Sequence[PersonScore], *, min_similarity: float, min_margin: float) -> float | None:
+    """The lead of the best score over the runner-up, or None when it does not name anyone."""
+    if not scores:
+        return None
+    margin = scores[0].score - (scores[1].score if len(scores) > 1 else 0.0)
+    return None if scores[0].score < min_similarity or margin < min_margin else margin
+
+
 def decide_match(
     scores: Sequence[PersonScore],
     det: FaceDetection,
@@ -2009,13 +2022,11 @@ def decide_match(
     frame_ts: int | None = None,
 ) -> FaceMatch | None:
     """Accept the top identity only if it clears both the absolute and the margin threshold."""
-    if not scores:
+    margin = accepted_margin(scores, min_similarity=min_similarity, min_margin=min_margin)
+    if margin is None:
         return None
     best = scores[0]
     runner = scores[1] if len(scores) > 1 else None
-    margin = best.score - (runner.score if runner else 0.0)
-    if best.score < min_similarity or margin < min_margin:
-        return None
     return FaceMatch(
         name=best.name,
         similarity=best.score,

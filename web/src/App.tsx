@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { Animals } from "@/components/animals"
 import { Activity } from "@/components/activity"
@@ -9,13 +9,15 @@ import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
+import { Training } from "@/components/training"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import { animalCameras, type AnimalSummary } from "@/lib/animals"
 import type { FeedItem, ServiceId } from "@/lib/derive"
-import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
+import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth, resolveCameraName } from "@/lib/derive"
+import { parseRoute } from "@/lib/training"
 
 export default function App() {
   const data = useKeystoneData()
@@ -51,6 +53,22 @@ export default function App() {
     document.title = `${prefix}${appName}${consoleName ? ` · ${consoleName}` : ""}`
   }, [appName, consoleName, health.tone])
 
+  const [hash, setHash] = useState(() => window.location.hash)
+  useEffect(() => {
+    const onHash = () => setHash(window.location.hash)
+    window.addEventListener("hashchange", onHash)
+    return () => window.removeEventListener("hashchange", onHash)
+  }, [])
+  // A demo or a static snapshot has no server to train on.
+  const route = localHistory ? null : parseRoute(hash)
+  const onTraining = route !== null
+  useEffect(() => {
+    // The dashboard sections are not on the page while training is open, so the browser cannot scroll to them itself.
+    if (onTraining) window.scrollTo(0, 0)
+    else if (window.location.hash) document.getElementById(window.location.hash.slice(1))?.scrollIntoView()
+  }, [onTraining])
+  const cameraName = useCallback((id: string) => resolveCameraName(id, undefined, status.cameras), [status.cameras])
+
   return (
     <TooltipProvider delayDuration={200}>
       <div className="min-h-svh">
@@ -63,6 +81,7 @@ export default function App() {
           setLive={data.setLive}
           lastUpdated={data.lastUpdated}
           refresh={() => { data.refresh(); history.refresh() }}
+          training={localHistory ? undefined : onTraining}
           theme={preference}
           setTheme={setPreference}
           sections={[
@@ -73,6 +92,19 @@ export default function App() {
             { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
         />
+        {route ? (
+        <main className="mx-auto min-h-[calc(100svh-10rem)] max-w-[1200px] px-4 py-6 sm:px-6">
+          {data.connection === "connecting"
+            ? <p role="status" className="mt-10 text-center text-sm text-muted-foreground">Connecting to Keystone…</p>
+            : <Training
+                enabled={Boolean(status.training?.enabled)}
+                token={data.adminToken}
+                onToken={data.setAdminToken}
+                route={route}
+                cameraName={cameraName}
+              />}
+        </main>
+        ) : (
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
           <Overview
             status={status}
@@ -109,6 +141,7 @@ export default function App() {
             onOpen={setOpenEvent}
           />
         </main>
+        )}
         <SiteFooter
           appName={appName}
           version={String(status.version || "")}

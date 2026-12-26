@@ -110,6 +110,7 @@ from .stt import (
     extract_audio,
 )
 from .tls import PinnedTCPConnector, load_or_pin_fingerprint
+from .training import Named, Observation, Trainer
 from .vlm import VisionClient
 
 if TYPE_CHECKING:
@@ -1640,6 +1641,7 @@ class WorkerService:
         frame_cache: EventFrameCache | None = None,
         event_clips: EventClips | None = None,
         on_indexed_delivery: Callable[[float], None] | None = None,
+        trainer: Trainer | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -1663,6 +1665,7 @@ class WorkerService:
         self.frame_cache = frame_cache
         self.event_clips = event_clips
         self.on_indexed_delivery = on_indexed_delivery
+        self.trainer = trainer
         self.wildlife = WildlifeClassifier(embedder, vocab)
         animals = config.animal_reid
         self.animal_reid = AnimalShadow(config) if animals.enabled is True or animals.shadow is True else None
@@ -3326,6 +3329,8 @@ class WorkerService:
             await self.lpr_reader.close()
         if self.animal_reid is not None:
             await self.animal_reid.close()
+        if self.trainer is not None:
+            await self.trainer.close()
 
     async def submit(self, envelope: dict[str, Any]) -> dict[str, Any]:
         """Admit a Protect control command into the bounded priority queue."""
@@ -4513,6 +4518,7 @@ class WorkerService:
         targets: list[tuple[int, int, tuple[float, float, float, float], str | None]] = []
         by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None]]] = {}
         clip_vectors_by_ts: dict[int, list[list[float]]] = {}
+        observations: list[Observation] = []
         query_embeddings: list[tuple[str | None, list[float]]] = []
         wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
         extra_wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
@@ -4596,6 +4602,8 @@ class WorkerService:
                                 else:
                                     extra_wildlife_by_crop[tracker, ts] = match
                         if usable_region:
+                            if kind:
+                                observations.append(Observation(tracker, ts, kind.lower(), region, vec, frame))
                             timestamped_queries.append((ts, kind, vec))
                             if kind:
                                 k = kind.lower()
@@ -4676,6 +4684,11 @@ class WorkerService:
             priority_ts=[*face_ts, *person_target_ts, *caption_ts],
         )
         self._log_face_result(event_id, camera_id, face_result)
+        trained: list[Named] = []
+        if self.trainer is not None:
+            trained = self.trainer.observe(
+                job.site_id, camera_id, event_id, observations, face_result.faces if face_result else (),
+            )
         t_lpr_start = time.monotonic()
         plate_result = await self._scan_plates(
             body,
@@ -5286,7 +5299,7 @@ class WorkerService:
         self._release_lpr_claim(lpr_claim)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
-        identity_dicts = [i.to_dict() for i in identities]
+        identity_dicts = [i.to_dict() for i in (*identities, *trained)]
         if skip_reason is None:
             LOG.info(
                 "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
@@ -5398,6 +5411,8 @@ class WorkerService:
                     else:
                         suffix = " ".join(f"{name} was identified in this event." for name in missing)
                     payload["description"] = f"{text} {suffix}".strip()
+            if not job.caption_skipped:
+                payload["description"] = self._with_trained_names(job, key[1], key[2], payload["description"])
             await self._send_caption(job, payload, results, images, extra_parts)
             if names:
                 self._caption_names[key] = names
@@ -5406,6 +5421,20 @@ class WorkerService:
                     self._caption_names.popitem(last=False)
             else:
                 self._caption_names.pop(key, None)
+
+    def _with_trained_names(self, job: _QueuedJob, camera_id: str, event_id: str, text: str) -> str:
+        """Add what the dashboard's live trained models recognized in this event."""
+        if self.trainer is None:
+            return text
+        found = self.trainer.named(job.site_id, camera_id, event_id)
+        names = list(dict.fromkeys(n.name for n in found if not name_mentioned(text, n.name)))
+        if not names:
+            return text
+        if self.config.vision.localized_description_language:
+            suffix = "(" + ", ".join(names) + ")"
+        else:
+            suffix = f"Recognized: {', '.join(names)}."
+        return f"{text} {suffix}".strip()
 
     async def _send_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],
@@ -6005,6 +6034,7 @@ class WorkerService:
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         job.set_phase("callback")
+        vlm_result.description = self._with_trained_names(job, cam_id, evt_id, vlm_result.description)
         description = vlm_result.description
         # RequestAI has no per-event postVLM flag on some controllers. Always require
         # the camera's explicit Protect opt-in, even for an exact stored image match.

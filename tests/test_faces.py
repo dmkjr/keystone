@@ -12,6 +12,7 @@ import re
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -991,6 +992,19 @@ async def test_later_caption_preserves_event_name_without_reidentifying_subject(
     assert not vision.calls[-1]["people"]
     await worker._run_recognize_keyframes(_job("doorbell", "ev2", 1_040_000))
     assert "Alice" not in posted[-1]["description"]
+
+
+async def test_live_trained_name_reaches_the_caption_once(worker_env):
+    worker, _, _, _, _, posted = worker_env
+    asked = []
+    found = SimpleNamespace(name="Pool truck")
+    worker.trainer = SimpleNamespace(named=lambda *where: asked.append(where) or [found, found])
+    job = _job("doorbell", "ev", 1000)
+    for text, expected in (("A truck parks.", "A truck parks. Recognized: Pool truck."),
+                           ("The Pool truck parks.", "The Pool truck parks.")):
+        await worker._post_caption(job, {"cameraId": "doorbell", "eventId": "ev", "description": text}, [], None)
+        assert posted[-1]["description"] == expected
+    assert asked == [(job.site_id, "doorbell", "ev")] * 2
 
 
 async def test_caption_name_is_scoped_to_site_camera_and_current_gallery(worker_env):

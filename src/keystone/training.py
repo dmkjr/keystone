@@ -20,7 +20,14 @@ from PIL import Image
 
 from .config import Config
 from .embedder import Embedder
-from .face import CAMERA_REFERENCE, IMAGE_SUFFIXES, DetectedFace, FaceRecognizer, accepted_margin
+from .face import (
+    CAMERA_REFERENCE,
+    IMAGE_SUFFIXES,
+    DetectedFace,
+    FaceMatch,
+    FaceRecognizer,
+    accepted_margin,
+)
 from .training_model import MIN_MOMENTS, Classifier, fit, held_out, report, unit
 from .training_store import KINDS, TrainingStore, clean_name, moment, unpack
 
@@ -121,6 +128,21 @@ def _read_upload(raw: bytes, side: int) -> bytes:
         raise ValueError("Use a JPEG, PNG or WebP photo") from exc
 
 
+def _by_person(matches: Sequence[FaceMatch]) -> list[dict[str, Any]]:
+    """The best look at each person named in an event, and how many frames agreed."""
+    people: dict[str, list[FaceMatch]] = {}
+    for match in matches:
+        people.setdefault(match.name, []).append(match)
+    found = []
+    for name, seen in people.items():
+        best = max(seen, key=lambda m: m.similarity)
+        found.append({
+            "name": name, "similarity": round(best.similarity, 4), "margin": round(best.margin, 4), "frames": len(seen),
+            "captured": best.frame_ts or int(time.time() * 1000),
+        })
+    return found
+
+
 class Trainer:
     """Shared by the event worker, which feeds it, and the dashboard, which teaches it."""
 
@@ -137,7 +159,7 @@ class Trainer:
         self._active: list[_Active] = []
         self._classes: dict[str, tuple[str, bool]] = {}
         self._train_lock = threading.Lock()
-        self._pending: deque[tuple[str, str, str, list[Observation], dict[int, dict], list[DetectedFace]]] = deque()
+        self._pending: deque[tuple[str, str, str, list[Observation], dict[int, dict], list[DetectedFace], list[dict]]] = deque()
         self._task: asyncio.Task[None] | None = None
         self._recent: deque[tuple[str, str, str, float, np.ndarray]] = deque(maxlen=256)
         self._named: OrderedDict[tuple[str, str, str], list[Named]] = OrderedDict()
@@ -170,7 +192,7 @@ class Trainer:
 
     def observe(
         self, site: str | None, camera: str, event: str, items: Sequence[Observation],
-        faces: Sequence[DetectedFace] = (),
+        faces: Sequence[DetectedFace] = (), matches: Sequence[FaceMatch] = (),
     ) -> list[Named]:
         """Name known subjects now and queue the photos. Never raises into event processing."""
         site = site or ""
@@ -191,7 +213,7 @@ class Trainer:
             LOG.warning("Training photo queue full, skipping event")
             return named
         # Face galleries are shared by every site, so only this console's own faces are offered for naming.
-        self._pending.append((site, camera, event, _largest(items), guesses, [] if site else list(faces)))
+        self._pending.append((site, camera, event, _largest(items), guesses, [] if site else list(faces), _by_person(matches)))
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._drain())
         return named
@@ -251,8 +273,10 @@ class Trainer:
 
     def _save(
         self, site: str, camera: str, event: str, items: list[Observation], guesses: dict[int, dict],
-        faces: list[DetectedFace],
+        faces: list[DetectedFace], matches: list[dict],
     ) -> None:
+        if matches:
+            self.store.add_matches(site, camera, event, matches)
         by_frame: dict[int, list[Observation]] = {}
         for item in items:
             if not self._is_repeat(site, camera, item.kind, np.asarray(item.vector, dtype=np.float32)):
@@ -574,6 +598,7 @@ class Trainer:
                     path.rename(destination)
                 old.rmdir()
             gallery.sync()
+        self.store.rename_matches(old.name, new.name)
 
     def delete_person_photo(self, name: Any, file: Any) -> None:
         gallery = self._gallery()
@@ -600,3 +625,4 @@ class Trainer:
                 path.unlink()
             folder.rmdir()
             gallery.sync()
+        self.store.delete_matches(folder.name)

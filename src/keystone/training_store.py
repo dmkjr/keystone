@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS guesses(
  sample TEXT NOT NULL REFERENCES samples ON DELETE CASCADE,
  class TEXT NOT NULL, score REAL NOT NULL, familiar INTEGER NOT NULL, PRIMARY KEY(model, sample));
 CREATE INDEX IF NOT EXISTS guesses_sample ON guesses(sample);
+CREATE TABLE IF NOT EXISTS matches(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL,
+ name TEXT NOT NULL, similarity REAL NOT NULL, margin REAL NOT NULL, frames INTEGER NOT NULL,
+ captured INTEGER NOT NULL, created INTEGER NOT NULL, UNIQUE(site, event, name));
 """
 
 
@@ -120,6 +124,7 @@ class TrainingStore:
         """Drop unlabelled photos past the age or count limit. Labelled photos stay until removed."""
         unlabelled = "NOT EXISTS(SELECT 1 FROM labels WHERE sample=samples.id AND class IS NOT NULL)"
         with self.transaction() as db:
+            db.execute("DELETE FROM matches WHERE created < ?", (int(time.time()) - self.sample_days * 86400,))
             return db.execute(
                 f"DELETE FROM samples WHERE {unlabelled} AND (created < ? OR id IN ("
                 f"SELECT id FROM samples WHERE {unlabelled} ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?))",
@@ -138,6 +143,35 @@ class TrainingStore:
     def delete_samples(self, ids: Sequence[str]) -> None:
         with self.transaction() as db:
             db.executemany("DELETE FROM samples WHERE id=?", [(i,) for i in ids])
+
+    # -- recognized people ---------------------------------------------------------
+
+    def add_matches(self, site: str, camera: str, event: str, matches: Iterable[dict[str, Any]]) -> None:
+        """Remember who was named in an event. A better look at the same event replaces the row under a new id,
+        so a reader that asks for everything after the last id it saw also gets the improvement."""
+        now = int(time.time())
+        with self.transaction() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO matches(site,camera,event,name,similarity,margin,frames,captured,created) "
+                "SELECT :site,:camera,:event,:name,:similarity,:margin,:frames,:captured,:now WHERE NOT EXISTS("
+                "SELECT 1 FROM matches WHERE site=:site AND event=:event AND name=:name AND similarity>=:similarity)",
+                [m | {"site": site, "camera": camera, "event": event, "now": now} for m in matches],
+            )
+
+    def matches(self, after: int, limit: int) -> list[dict[str, Any]]:
+        with self.transaction() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT id,camera,event,name,similarity,margin,frames,captured FROM matches "
+                "WHERE site='' AND id>? ORDER BY id LIMIT ?", (after, limit),
+            )]
+
+    def rename_matches(self, old: str, new: str) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE OR REPLACE matches SET name=? WHERE name=?", (new, old))
+
+    def delete_matches(self, name: str) -> None:
+        with self.transaction() as db:
+            db.execute("DELETE FROM matches WHERE name=?", (name,))
 
     # -- models --------------------------------------------------------------------
 

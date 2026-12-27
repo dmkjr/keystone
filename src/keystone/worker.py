@@ -4688,6 +4688,7 @@ class WorkerService:
         if self.trainer is not None:
             trained = self.trainer.observe(
                 job.site_id, camera_id, event_id, observations, face_result.faces if face_result else (),
+                face_result.matches if face_result else (),
             )
         t_lpr_start = time.monotonic()
         plate_result = await self._scan_plates(

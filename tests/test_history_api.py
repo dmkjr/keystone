@@ -178,3 +178,22 @@ async def test_overflow_reports_gap_and_keeps_recent_buffered_writes(tmp_path, m
             page = await (await client.get("/api/history")).json()
             assert page["incomplete"] and page["cameraCounts"] == {"cam": 2}
             assert [item["kind"] for item in page["items"]] == ["face"]
+
+
+async def test_history_lists_quiet_cameras_until_they_are_a_week_old(tmp_path: Path):
+    now = int(time.time() * 1000)
+    hour = 3_600_000
+    with closing(HistoryStore(tmp_path / "activity.sqlite")) as store:
+        for camera, age, kind in (
+            ("busy", 1, "face"), ("busy", 2, "lpr"), ("busy", 30, "face"),
+            ("quiet", 100, "caption"), ("gone", 200, "caption"), ("", 1, "caption"),
+        ):
+            store.record({"kind": kind, "cameraId": camera, "timestamp": now - age * hour})
+        async with TestClient(TestServer(create_status_app(dict, history=store))) as client:
+            day = (await (await client.get("/api/history?range=24h")).json())["cameras"]
+            month = (await (await client.get("/api/history?range=30d")).json())["cameras"]
+    assert day == [
+        {"id": "busy", "lastSeen": now - hour, "events": 2, "faces": 1, "plates": 1},
+        {"id": "quiet", "lastSeen": now - 100 * hour, "events": 0, "faces": 0, "plates": 0},
+    ]
+    assert [c["id"] for c in month] == ["busy", "gone", "quiet"]

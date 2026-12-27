@@ -1,3 +1,4 @@
+import { adminRequest } from "@/lib/admin-request"
 export const kinds = {
   vehicle: { one: "vehicle", many: "Vehicles", example: "Pool service truck" },
   person: { one: "person", many: "People by appearance", example: "Delivery driver" },
@@ -60,30 +61,8 @@ export type Photo = {
 export type PhotoPage = { total: number; photos: Photo[] }
 export type PersonPhoto = { file: string; photo: string; status: string }
 
-export class TrainingError extends Error {
-  status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
-  }
-}
-
-export async function trainingRequest<T>(token: string, path = "", body?: Record<string, unknown> | File): Promise<T> {
-  const response = await fetch(`api/training${path}`, {
-    method: body ? "POST" : "GET",
-    cache: "no-store",
-    headers: { "x-token": token, ...(body && !(body instanceof File) ? { "content-type": "application/json" } : {}) },
-    body: body instanceof File ? body : body && JSON.stringify(body),
-  })
-  if (response.ok) return (await response.json()) as T
-  const text = await response.text()
-  let message = text
-  try {
-    message = (JSON.parse(text) as { error?: string }).error ?? text
-  } catch {
-    // Access errors are plain text.
-  }
-  throw new TrainingError(response.status, message || "Keystone did not answer")
+export function trainingRequest<T>(token: string, path = "", body?: Record<string, unknown> | File): Promise<T> {
+  return adminRequest<T>(token, `api/training${path}`, body)
 }
 
 /** What a name still needs before it can be trained, or null when it is ready. */

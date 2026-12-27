@@ -65,7 +65,8 @@ class HistoryStore:
                 search_text TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS activity_time ON activity(timestamp, id);
-            CREATE INDEX IF NOT EXISTS activity_category ON activity(timestamp, categories);
+            DROP INDEX IF EXISTS activity_category;
+            CREATE INDEX IF NOT EXISTS activity_totals ON activity(timestamp, categories, camera_id);
             CREATE INDEX IF NOT EXISTS worker_events ON activity(timestamp, id) WHERE worker_event=1;
             CREATE TABLE IF NOT EXISTS camera_event_minute (
                 minute_ms INTEGER NOT NULL,

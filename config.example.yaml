@@ -409,7 +409,7 @@ web:
                                     # dashboard by hostname; see the admin_token note below before doing so.
   port: 8088
   allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client (site join topology visible to LAN)
-  admin_token: ""                   # Token for dashboard training and site edits (GET-full/PUT /api/sites). NOT controller.api_key:
+  admin_token: ""                   # Token for dashboard settings, training and site edits (GET-full/PUT /api/sites). NOT controller.api_key:
                                     # the browser sends this over plain HTTP and joined sites receive their own keys.
                                     # Requires a loopback bind_host (127.0.0.1/::1/localhost): binding to the LAN over plain
                                     # HTTP would put the token on the network, so startup refuses that combination.

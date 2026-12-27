@@ -6,6 +6,7 @@ import asyncio
 import errno
 import logging
 import os
+from collections.abc import Callable
 from typing import Any
 
 from aiohttp import web
@@ -65,7 +66,9 @@ class KeystoneRuntime:
         vision: VisionClient | None = None,
         stt: Transcriber | None = None,
         lpr: LicensePlateRecognizer | None = None,
+        restart: Callable[[], None] | None = None,
     ) -> None:
+        self._restart = restart
         self.config = config.resolve_defaults()
         ai_key = self.config.device.enabled
         self.store: DeviceStateStore | None = (
@@ -637,6 +640,7 @@ class KeystoneRuntime:
                 ffmpeg=self.config.ffmpeg_path,
                 animal_shadow=self.worker.animal_reid if self.worker else None,
                 trainer=self.trainer,
+                restart=self._restart,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
             )

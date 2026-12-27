@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 MINUTE_MS = 60_000
 RETENTION_MS = 30 * 24 * 3_600_000
+# A quiet camera stays listed this long after its last event.
+CAMERA_LISTED_MS = 7 * 24 * 3_600_000
 
 # These bit values are stored on disk. An item may belong to several categories.
 CATEGORY_BITS = {"caption": 1, "face": 2, "lpr": 4, "audio": 8, "package": 16, "detection": 32}
@@ -163,6 +165,23 @@ def _camera_counts(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> dict
     return counts
 
 
+def _cameras(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    """Every camera heard from lately, with what it saw between the two times."""
+    return [
+        dict(row) for row in conn.execute(
+            """SELECT camera_id AS id, max(timestamp) AS lastSeen, sum(timestamp >= :start) AS events,
+                      sum(timestamp >= :start AND categories & :face != 0) AS faces,
+                      sum(timestamp >= :start AND categories & :lpr != 0) AS plates
+               FROM activity WHERE camera_id != '' AND timestamp BETWEEN :listed AND :end
+               GROUP BY camera_id""",
+            {
+                "start": start_ms, "end": end_ms, "listed": min(start_ms, end_ms - CAMERA_LISTED_MS),
+                "face": CATEGORY_BITS["face"], "lpr": CATEGORY_BITS["lpr"],
+            },
+        )
+    ]
+
+
 def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
     window = "timestamp BETWEEN ? AND ?"
     bounds = (query.start_ms, query.end_ms)
@@ -185,6 +204,7 @@ def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
                 if mask & bit:
                     counts[name] += count
         camera_counts = _camera_counts(conn, *bounds)
+        cameras = _cameras(conn, *bounds)
 
         where = window
         args: list[Any] = list(bounds)
@@ -219,5 +239,6 @@ def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
         "incomplete": incomplete,
         "counts": counts,
         "cameraCounts": camera_counts,
+        "cameras": cameras,
         "nextCursor": next_cursor,
     }

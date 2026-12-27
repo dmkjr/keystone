@@ -195,7 +195,7 @@ export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; k
         <Empty className="border bg-card">
           <EmptyHeader>
             <EmptyTitle>Face recognition is off</EmptyTitle>
-            <EmptyDescription>Set faces.enabled to true in config.yaml and restart Keystone to teach it people.</EmptyDescription>
+            <EmptyDescription>Turn on face recognition in <a href="#settings/faces">Settings</a> to teach Keystone people.</EmptyDescription>
           </EmptyHeader>
         </Empty>
       </>

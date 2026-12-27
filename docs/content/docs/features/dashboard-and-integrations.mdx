@@ -35,22 +35,36 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 ### What it shows [#what-it-shows]
 
 - **Overall health** at the top, with a summary such as **All systems operational** or the services that need attention.
-- **Service cards** for **Protect control**, **Find Anything**, **Vision captions**, **Speech to text**, **Face recognition**, **License plates**, **Face enhance** and the **Virtual AI Port**. Every card shows whether the service is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error.
+- **Service cards** for **Protect control**, **Find Anything**, **Vision captions**, **Speech to text**, **Face recognition**, **License plates**, **Face enhance** and the **Virtual AI Port**. Every card shows whether the service is **Ready**, **Off / Disabled** (with a link to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error.
 - **The hardware badge** at the top right, for example **CPU** or **OpenVINO · GPU**. Select it to see the detected hardware, the execution provider for each model and the video decode backend.
-- **Cameras:** the paired cameras, with frames analyzed and events for the selected period. See [Activity history](#activity-history).
+- **Cameras:** every camera with an event in the last 7 days, with its last event and the events, faces and plates for the selected period. Cameras paired to the virtual AI Port have their own table with streams and frames analyzed. See [Activity history](#activity-history).
 - **Activity:** a feed of captions, detections, faces, plates, audio events, packages, transcripts, on-demand summaries and Enhance Face runs. Select an entry to see its description, tags, identities, plates, transcript, processing details and the raw event.
 
 The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
 
 <Callout title="Not seeing descriptions or transcripts?">
 
-Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect**, or reporting an error.
+Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with a link to turn it on), **Off in Protect**, or reporting an error.
 
 In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar to open saved event descriptions. It starts collapsed until clicked once.
 
 **Speech-to-Text** transcribes spoken audio from camera microphones into text. Keystone does not generate spoken audio narration of descriptions.
 
 </Callout>
+
+### Changing settings [#change-settings]
+
+Select **Settings** at the top of the dashboard, or **Turn on** on a service card, to change features, models, thresholds, API keys and alerts without editing `config.yaml`. The **Cameras** page names your cameras and tells Keystone what each one looks at.
+
+1. Set [`web.admin_token`](/docs/reference/configuration/core/#web) once, and open the dashboard over HTTPS (`web.use_tls: true`) or loopback. Settings ask for the token.
+2. Change what you want and select **Save**. Keystone runs its startup checks first and explains anything it cannot use.
+3. Select **Restart now**. Camera names and notes apply without a restart.
+
+- Changes are stored in `settings.json` in `state_dir`, readable only by the Keystone user. They take priority over `config.yaml` and `KEYSTONE_*` variables. Select **Use that** under a changed setting to return to the server's own value.
+- If Keystone cannot start with your changes, it goes back to the last settings that worked and shows the reason.
+- To drop every change, stop Keystone, delete `settings.json` and start it again.
+- Saved API keys are never shown again. If you change a service's address, enter its key again, so a stored key is never sent somewhere new.
+- Addresses, ports, file locations and dashboard access can only be changed in `config.yaml`, so a mistake cannot lock you out.
 
 ### Settings [#web-settings]
 
@@ -93,6 +107,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
 | `/api/training`, `/api/training/photos`, `/api/training/matches?after={id}` | [Training](/docs/features/training/) data, and who was recognized in recent events. Always requires `web.admin_token` in `x-token`, over HTTPS or loopback |
+| `GET` and `PUT /api/settings`, `POST /api/settings/restart` | [Settings](#change-settings). Always require `web.admin_token` in `x-token`, over HTTPS or loopback. Secrets are reported only as set or not |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 

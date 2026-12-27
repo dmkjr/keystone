@@ -1,5 +1,5 @@
 import { countCategories, matchesSearch } from "@/lib/derive"
-import type { Category, FeedItem } from "@/lib/derive"
+import type { Category, FeedItem, SeenCamera } from "@/lib/derive"
 import type { FeedEvent } from "@/lib/types"
 
 export const RANGES = {
@@ -16,6 +16,8 @@ export interface HistoryPage<T = FeedEvent> {
   items: T[]
   counts: Record<HistoryCategory, number>
   cameraCounts: Record<string, number>
+  /** Cameras heard from in the last week, or the period if longer. Missing from older runtimes. */
+  cameras?: SeenCamera[]
   matched: number
   nextCursor: string | null
   incomplete?: boolean
@@ -27,6 +29,22 @@ export function historyUrl(range: HistoryRange, category: HistoryCategory, query
   if (query.trim()) params.set("q", query.trim())
   if (cursor) params.set("cursor", cursor)
   return `api/history?${params}`
+}
+
+function seenInFeed(feed: FeedItem[], start: number): SeenCamera[] {
+  const seen = new Map<string, SeenCamera>()
+  for (const { cameraId, timestamp, categories } of feed) {
+    if (!cameraId || timestamp == null) continue
+    const camera = seen.get(cameraId) ?? { id: cameraId, lastSeen: 0, events: 0, faces: 0, plates: 0 }
+    camera.lastSeen = Math.max(camera.lastSeen, timestamp)
+    if (timestamp >= start) {
+      camera.events += 1
+      camera.faces += Number(categories.includes("face"))
+      camera.plates += Number(categories.includes("lpr"))
+    }
+    seen.set(cameraId, camera)
+  }
+  return [...seen.values()]
 }
 
 /** Static snapshots and the animated demo can browse only their embedded events. */
@@ -41,6 +59,7 @@ export function localHistory(
     items: matches.slice(offset, offset + PAGE_SIZE),
     counts: countCategories(within),
     cameraCounts: {},
+    cameras: seenInFeed(feed, start),
     matched: matches.length,
     nextCursor: offset + PAGE_SIZE < matches.length ? String(offset + PAGE_SIZE) : null,
   }

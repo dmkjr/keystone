@@ -457,10 +457,9 @@ export function resolveCameraName(
       typeof v === "string" ? v.trim() : v && typeof v === "object" ? str((v as { name?: string }).name) : ""
     const direct = pick(cameras[camId])
     if (direct) return direct
-    const norm = (s: string) => s.replace(/[:-]/g, "").trim().toUpperCase()
-    const target = norm(camId)
+    const target = plainId(camId)
     for (const [k, v] of Object.entries(cameras)) {
-      if (norm(k) === target) {
+      if (plainId(k) === target) {
         const name = pick(v)
         if (name) return name
       }
@@ -1314,6 +1313,28 @@ export interface CameraView {
   events: number
   audioEvents: number
 }
+
+/** A camera Keystone has events from. Protect sends most of these through the AI Key, not the AI Port. */
+export interface SeenCamera {
+  id: string
+  lastSeen: number
+  events: number
+  faces: number
+  plates: number
+}
+
+/** Protect ids and MACs are written with and without separators. */
+export const plainId = (id: string) => id.replace(/[:-]/g, "").trim().toUpperCase()
+
+/** Cameras Keystone analyzes for Protect, by name. AI Port cameras have their own list. */
+export function keyCameras(seen: SeenCamera[], ported: CameraView[], names: KeystoneStatus["cameras"]) {
+  const paired = new Set(ported.map((camera) => plainId(camera.id)))
+  return seen
+    .filter((camera) => !paired.has(plainId(camera.id)))
+    .map((camera) => ({ ...camera, name: resolveCameraName(camera.id, undefined, names) }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+export type KeyCamera = ReturnType<typeof keyCameras>[number]
 
 const DETECTION_ORDER: DetectionKey[] = ["person", "vehicle", "animal", "face", "licensePlate", "package"]
 

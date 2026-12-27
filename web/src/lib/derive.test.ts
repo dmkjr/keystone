@@ -7,6 +7,7 @@ import {
   captionLatencies,
   countCategories,
   deriveCameras,
+  keyCameras,
   deriveServices,
   detectAcceleration,
   itemCategories,
@@ -1002,5 +1003,13 @@ describe("Animal recognition service", () => {
     expect(card(true).chips[1].label).toBe("OpenVINO · GPU")
     expect(card(true).rows.map((r) => r.value)).toEqual(["110 ms", expect.any(String), "On", "Off"])
     expect(card(false).rows.at(-1)?.value).toBe("On")
+  })
+})
+
+describe("keyCameras", () => {
+  it("names the cameras Protect sends and leaves out those on the AI Port", () => {
+    const seen = ["bbb", "aaa", "AA:BB"].map((id) => ({ id, lastSeen: 1, events: 2, faces: 1, plates: 0 }))
+    const ported = deriveCameras({ aiport: { enabled: true, pairedCameras: [{ deviceId: "aabb" }] } })
+    expect(keyCameras(seen, ported, { bbb: "Attic" }).map((c) => c.name)).toEqual(["aaa", "Attic"])
   })
 })

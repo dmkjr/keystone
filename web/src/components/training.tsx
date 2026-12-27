@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Plus, UserRound } from "lucide-react"
 import { cn } from "cn"
 
+import { SignIn } from "@/components/sign-in"
 import { TrainingModel } from "@/components/training-model"
 import { TrainingPeople } from "@/components/training-people"
 import { StatusDot } from "@/components/status"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
-import { kinds, openRoute, TrainingError, trainingRequest, type Kind, type Mode, type Overview, type TrainingRoute } from "@/lib/training"
+import { RequestError } from "@/lib/admin-request"
+import { kinds, openRoute, trainingRequest, type Kind, type Mode, type Overview, type TrainingRoute } from "@/lib/training"
 
 const REFRESH_MS = 15_000
 const modeTone: Record<Mode, "ok" | "info" | "off"> = { live: "ok", trial: "info", off: "off" }
@@ -24,30 +26,6 @@ export type TrainingContext = {
   refresh: () => Promise<void>
   setError: (message: string) => void
   cameraName: (id: string) => string
-}
-
-function SignIn({ rejected, onToken }: { rejected: string | null; onToken: (token: string) => void }) {
-  const [value, setValue] = useState("")
-  return (
-    <form
-      className="mx-auto mt-10 max-w-sm space-y-3 rounded-xl border bg-card p-5"
-      onSubmit={(event) => {
-        event.preventDefault()
-        onToken(value.trim())
-      }}
-    >
-      <h1 className="text-xl font-semibold tracking-tight">Teach Keystone</h1>
-      <p className="text-sm text-muted-foreground">
-        Training shows photos of people and changes what Protect reports, so it needs the admin token (web.admin_token on the server).
-      </p>
-      <label className="grid gap-1.5 text-sm font-medium">
-        Admin token
-        <Input type="password" autoComplete="off" spellCheck={false} autoFocus value={value} onChange={(event) => setValue(event.target.value)} />
-      </label>
-      {rejected && <p role="alert" className="text-sm text-destructive">{rejected}</p>}
-      <Button type="submit" disabled={!value.trim()}>Continue</Button>
-    </form>
-  )
 }
 
 function NewModel({ ctx }: { ctx: TrainingContext }) {
@@ -158,7 +136,7 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
   const working = useRef(false)
 
   const fail = useCallback((failure: unknown) => {
-    if (failure instanceof TrainingError && [401, 403, 429].includes(failure.status)) {
+    if (failure instanceof RequestError && failure.denied) {
       setOverview(null)
       setDenied(failure.message)
     } else {
@@ -218,7 +196,14 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
     )
   }
   if (!token || denied) {
-    return <SignIn rejected={denied} onToken={(next) => { setDenied(null); onToken(next) }} />
+    return (
+      <SignIn
+        title="Teach Keystone"
+        why="Training shows photos of people and changes what Protect reports, so it needs the admin token (web.admin_token on the server)."
+        rejected={denied}
+        onToken={(next) => { setDenied(null); onToken(next) }}
+      />
+    )
   }
   if (!overview) {
     return error

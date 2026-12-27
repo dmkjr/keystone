@@ -16,6 +16,7 @@ import { cn } from "cn"
 
 import { CopyButton, CopyJsonButton, focusSheet, KvTree } from "@/components/kv-tree"
 import { ChipList, SoftBadge, StatusBadge, toneText } from "@/components/status"
+import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import {
   Sheet,
@@ -27,6 +28,7 @@ import {
 } from "@/components/ui/sheet"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ServiceId, ServiceView } from "@/lib/derive"
+import { serviceSettings } from "@/lib/settings"
 
 export const SERVICE_META: Record<ServiceId, { icon: LucideIcon; blurb: string }> = {
   control: {
@@ -137,7 +139,7 @@ function NoticeNote({ notice, label, expanded }: { notice: string; label?: strin
   )
 }
 
-function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boolean }) {
+function ServiceBody({ s, settingsHref, expanded = false }: { s: ServiceView; settingsHref?: string; expanded?: boolean }) {
   return (
     <>
       {s.headline && (
@@ -221,7 +223,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
           <ChipList chips={s.rejections} />
         </div>
       )}
-      {s.disabledHint && (
+      {s.disabledHint && !settingsHref && (
         <p className="text-[13px] text-muted-foreground">
           Disabled. Enable with <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
         </p>
@@ -232,7 +234,16 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
   )
 }
 
-function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
+/** Where to change this service, or undefined when it cannot be changed from this page. */
+function settingsLink(s: ServiceView, editable: boolean) {
+  const page = serviceSettings[s.id]
+  return editable && page ? `#settings/${page}` : undefined
+}
+
+function ServiceCard({ s, onOpen, editable }: { s: ServiceView; onOpen: () => void; editable: boolean }) {
+  const settingsHref = settingsLink(s, editable)
+  const link = s.manageAnimals ? { href: "#animals", label: "Manage animals" }
+    : s.disabledHint && settingsHref ? { href: settingsHref, label: "Turn on" } : null
   const Icon = SERVICE_META[s.id].icon
   const card = (
     <button
@@ -260,18 +271,18 @@ function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
           {s.state}
         </StatusBadge>
       </div>
-      <ServiceBody s={s} />
+      <ServiceBody s={s} settingsHref={settingsHref} />
       <span className="mt-auto flex items-center gap-1 pt-1 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
         Details <ChevronRight className="size-3 transition-transform group-hover:translate-x-0.5" />
       </span>
     </button>
   )
-  if (!s.manageAnimals) return card
+  if (!link) return card
   return (
     <div className="relative grid min-w-0">
       {card}
-      <a href="#animals" className="absolute right-4 bottom-4 flex items-center gap-1 text-xs font-medium text-primary hover:underline">
-        Manage animals <ChevronRight className="size-3" />
+      <a href={link.href} className="absolute right-4 bottom-4 flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+        {link.label} <ChevronRight className="size-3" />
       </a>
     </div>
   )
@@ -279,9 +290,11 @@ function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
 
 export function Services({
   services,
+  editable,
   onOpen,
 }: {
   services: ServiceView[]
+  editable: boolean
   onOpen: (s: ServiceView) => void
 }) {
   const active = services.filter((s) => s.tone !== "off").length
@@ -290,7 +303,7 @@ export function Services({
       <SectionHead title="Services" meta={`${active} of ${services.length} enabled`} />
       <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
         {services.map((s) => (
-          <ServiceCard key={s.id} s={s} onOpen={() => onOpen(s)} />
+          <ServiceCard key={s.id} s={s} editable={editable} onOpen={() => onOpen(s)} />
         ))}
       </div>
     </section>
@@ -309,13 +322,16 @@ export function SectionHead({ title, meta, children }: { title: string; meta?: s
 
 export function ServiceSheet({
   service,
+  editable,
   onOpenChange,
 }: {
   service: ServiceView | null
+  editable: boolean
   onOpenChange: (open: boolean) => void
 }) {
   const s = service
   const Icon = s ? SERVICE_META[s.id].icon : null
+  const settingsHref = s ? settingsLink(s, editable) : undefined
   return (
     <Sheet open={Boolean(s)} onOpenChange={onOpenChange}>
       <SheetContent className="w-full gap-0 outline-none sm:max-w-md" onOpenAutoFocus={focusSheet}>
@@ -336,7 +352,7 @@ export function ServiceSheet({
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">
               <div className="space-y-3">
-                <ServiceBody s={s} expanded />
+                <ServiceBody s={s} settingsHref={settingsHref} expanded />
               </div>
               <div>
                 <p className="mb-2 text-[13px] font-medium text-muted-foreground">Raw status</p>
@@ -346,6 +362,9 @@ export function ServiceSheet({
               </div>
             </div>
             <SheetFooter className="border-t">
+              {settingsHref && (
+                <Button asChild><a href={settingsHref} onClick={() => onOpenChange(false)}>{s.disabledHint ? "Turn on in Settings" : "Change settings"}</a></Button>
+              )}
               <CopyJsonButton data={s.raw} />
             </SheetFooter>
           </>

@@ -48,6 +48,7 @@ class Setting:
     unit: str = ""
     advanced: bool = False
     key: str = ""  # For an address: the secret that is sent to it
+    vendor: str = ""  # For an address: the setting that picks the company when the address is empty
 
 
 @dataclass(frozen=True)
@@ -91,7 +92,7 @@ GROUPS = (
             ("openvino", "Built in (OpenVINO)"),
         )),
         Setting("vision.model", "Model", "text"),
-        Setting("vision.base_url", "Server address", "url", key="vision.api_key"),
+        Setting("vision.base_url", "Server address", "url", key="vision.api_key", vendor="vision.provider"),
         Setting("vision.api_key", "API key", "secret"),
         Setting("vision.language", "Language", "text", "Leave empty for English."),
         Setting("vision.caption_object_types", "Describe only", "choices", "Leave all off to describe everything.",
@@ -371,8 +372,9 @@ def _destination(address: Any) -> str:
         return text
 
 
-def _endpoint(config: Config, setting: Setting) -> tuple[str, Any]:
-    return _destination(_get(config, setting.path)), _get(config, setting.key)
+def _endpoint(config: Config, setting: Setting) -> tuple[str, Any, Any]:
+    vendor = _get(config, setting.vendor) if setting.vendor else None
+    return _destination(_get(config, setting.path)), vendor, _get(config, setting.key)
 
 
 def _guard_secrets(base: Config, current: Config, candidate: Config, changes: Mapping[str, Any]) -> None:
@@ -380,10 +382,10 @@ def _guard_secrets(base: Config, current: Config, candidate: Config, changes: Ma
     for setting in SETTINGS.values():
         if not setting.key or not _get(candidate, setting.key) or changes.get(setting.key):
             continue
-        address, key = _endpoint(candidate, setting)
-        # The server's own address and key belong together, so returning to both is fine.
-        if address != _endpoint(current, setting)[0] and (address, key) != _endpoint(base, setting):
-            raise SettingsError(f"{setting.label}: enter the {SETTINGS[setting.key].label} again when you change this")
+        # A key belongs to where it is used now, or to where config.yaml uses it. No other mix is safe.
+        if _endpoint(candidate, setting) not in (_endpoint(current, setting), _endpoint(base, setting)):
+            changed = " or ".join(SETTINGS[path].label for path in (setting.vendor, setting.path) if path)
+            raise SettingsError(f"{changed}: enter the {SETTINGS[setting.key].label} again when you change this")
     webhook = candidate.notifier
     if webhook.webhook_headers and _destination(webhook.webhook_url) != _destination(base.notifier.webhook_url):
         raise SettingsError("Webhook address: this one sends headers set in config.yaml, so change it there")

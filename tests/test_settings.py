@@ -97,6 +97,23 @@ def test_a_stored_key_is_never_sent_to_a_new_address(load):
     assert load().vision.api_key == "file-key"
 
 
+def test_a_stored_key_is_never_sent_to_another_company(load):
+    config = load()
+    config.settings_state.base.vision.base_url = ""
+    with pytest.raises(settings.SettingsError, match="Service or Server address: enter the API key again"):
+        settings.save(config, {"vision.provider": "gemini"}, {})
+    settings.save(config, {"vision.provider": "gemini", "vision.api_key": "gemini-key"}, {})
+    with pytest.raises(settings.SettingsError, match="API key again"):
+        settings.save(config, {"vision.provider": None}, {})
+
+
+def test_the_servers_own_key_never_goes_to_an_address_set_here(load):
+    config = load()
+    settings.save(config, {"vision.base_url": "https://other.example", "vision.api_key": "other-key"}, {})
+    with pytest.raises(settings.SettingsError, match="API key again"):
+        settings.save(config, {"vision.api_key": None}, {})
+
+
 def test_webhook_headers_from_the_server_are_not_sent_elsewhere(load):
     config = load()
     config.settings_state.base.notifier.webhook_headers = {"Authorization": "Bearer x"}

@@ -250,6 +250,28 @@ def test_face_sharpness_handles_degenerate_bboxes():
     assert face_sharpness(img, (float("nan"), 0.0, 50.0, 50.0)) == 0.0
 
 
+@pytest.mark.parametrize(
+    ("name", "px", "sharpness", "status"),
+    [
+        ("camera-1.jpg", 55, 10.0, "ok"),  # Measured a little differently once cropped.
+        ("camera-1.jpg", 30, 200.0, "small"),
+        ("trained-1.jpg", 55, 200.0, "small"),
+        ("trained-1.jpg", 100, 10.0, "blurry"),
+    ],
+)
+def test_camera_faces_are_not_measured_twice(tmp_path, name, px, sharpness, status):
+    class Analyzer(_FakeAnalyzer):
+        def detect(self, img, **_):
+            det = make_det(px=px)
+            det.sharpness = sharpness
+            return [det]
+
+    _write(tmp_path / "faces" / "Alice" / name, (200, 0, 0))
+    cfg = FacesConfig(enabled=True, gallery_dir=str(tmp_path / "faces"))
+    gallery = FaceGallery(cfg, Analyzer({(200, 0, 0): unit(10)}))
+    assert gallery._embed_reference(tmp_path / "faces" / "Alice" / name)[1] == status
+
+
 def test_embed_detections_uses_native_sharpness_for_quality_gate():
     class _StubEmbedder:
         def __init__(self) -> None:

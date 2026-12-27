@@ -6,7 +6,7 @@ import type { TrainingContext } from "@/components/training"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
-import { byGuess, faceGuess, percent, trainingRequest, type PersonPhoto, type Photo } from "@/lib/training"
+import { byGuess, faceGuess, openRoute, percent, routeHref, trainingRequest, type PersonPhoto, type Photo } from "@/lib/training"
 
 const GOOD_PHOTOS = 5
 const reasons: Record<string, string> = {
@@ -51,12 +51,10 @@ function Lookalikes({ ctx }: { ctx: TrainingContext }) {
   )
 }
 
-function PersonDetail({ name, ctx, onBack, onRenamed }: {
-  name: string
-  ctx: TrainingContext
-  onBack: () => void
-  onRenamed: (name: string) => void
-}) {
+const knownPeople = { page: "people", known: true } as const
+const personRoute = (person: string) => ({ ...knownPeople, person })
+
+function PersonDetail({ name, ctx }: { name: string; ctx: TrainingContext }) {
   const [photos, setPhotos] = useState<PersonPhoto[] | null>(null)
   const [draft, setDraft] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
@@ -69,6 +67,10 @@ function PersonDetail({ name, ctx, onBack, onRenamed }: {
       setError(error instanceof Error ? error.message : "Photos unavailable")
     }
   }, [token, name, setError])
+  const gone = () => openRoute(knownPeople, { replace: true })
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [])
   useEffect(() => {
     const first = setTimeout(() => void load(), 0)
     return () => clearTimeout(first)
@@ -97,13 +99,13 @@ function PersonDetail({ name, ctx, onBack, onRenamed }: {
     }
     if (next === name || await act({ action: "mergePeople", person: name, name: next, confirm: true })) {
       setDraft(null)
-      onRenamed(next)
+      openRoute(personRoute(next), { replace: true })
     }
   }
 
   return (
     <div>
-      <Button size="sm" variant="ghost" className="-ml-2" onClick={onBack}>All people</Button>
+      <Button asChild size="sm" variant="ghost" className="-ml-2"><a href={routeHref(knownPeople)}>All people</a></Button>
       <div className="my-3 flex flex-wrap items-center gap-2">
         {draft === null ? <h2 className="mr-auto text-xl font-semibold tracking-tight">{name}</h2> : (
           <form className="mr-auto flex gap-1.5" onSubmit={(event) => void rename(event)}>
@@ -116,7 +118,7 @@ function PersonDetail({ name, ctx, onBack, onRenamed }: {
           <>
             <span className="text-sm">Delete {name} and every photo?</span>
             <Button size="sm" variant="destructive" disabled={ctx.busy} onClick={async () => {
-              if (await act({ action: "deletePerson", person: name, confirm: true })) onBack()
+              if (await act({ action: "deletePerson", person: name, confirm: true })) gone()
             }}>Delete</Button>
             <Button size="sm" variant="ghost" onClick={() => setDeleting(false)}>Keep</Button>
           </>
@@ -141,7 +143,7 @@ function PersonDetail({ name, ctx, onBack, onRenamed }: {
                 </span>
                 <Button size="xs" variant="ghost" disabled={ctx.busy} onClick={async () => {
                   if (!await act({ action: "deletePersonPhoto", person: name, file: photo.file })) return
-                  if (photos.length === 1) onBack()
+                  if (photos.length === 1) gone()
                   else void load()
                 }}>Remove</Button>
               </div>
@@ -153,9 +155,7 @@ function PersonDetail({ name, ctx, onBack, onRenamed }: {
   )
 }
 
-export function TrainingPeople({ ctx }: { ctx: TrainingContext }) {
-  const [tab, setTab] = useState<"faces" | "people">("faces")
-  const [person, setPerson] = useState<string | null>(null)
+export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; known: boolean; person?: string }) {
   const [name, setName] = useState("")
   const [note, setNote] = useState<string | null>(null)
   const { overview, act } = ctx
@@ -208,11 +208,11 @@ export function TrainingPeople({ ctx }: { ctx: TrainingContext }) {
         Name the faces your cameras saw. New photos work right away, with no training step. Names appear in event descriptions.
       </p>
       <Lookalikes ctx={ctx} />
-      <Tabs label="People" value={tab} onChange={(next) => { setTab(next); setPerson(null) }} tabs={[
+      <Tabs label="People" value={known ? "known" : "faces"} href={(id) => routeHref({ page: "people", known: id === "known" })} tabs={[
         { id: "faces", label: "Faces to name", count: overview.faces },
-        { id: "people", label: "Known people", count: people.length },
+        { id: "known", label: "Known people", count: people.length },
       ]} />
-      {tab === "faces" ? (
+      {!known ? (
         <>
           <div className="my-3 flex min-h-8 flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <span role="status">{note ?? "Pick faces of one person, then say who it is. Find similar brings the rest forward."}</span>
@@ -246,12 +246,12 @@ export function TrainingPeople({ ctx }: { ctx: TrainingContext }) {
           </SelectionBar>
         </>
       ) : person ? (
-        <div className="mt-4"><PersonDetail key={person} name={person} ctx={ctx} onBack={() => setPerson(null)} onRenamed={setPerson} /></div>
+        <div className="mt-4"><PersonDetail key={person} name={person} ctx={ctx} /></div>
       ) : (
         <div className="mt-4 space-y-4">
           <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => {
             event.preventDefault()
-            if (name.trim()) setPerson(name.trim())
+            if (name.trim()) openRoute(personRoute(name.trim()))
             setName("")
           }}>
             <Input aria-label="New person's name" placeholder="New person’s name" maxLength={60} value={name}
@@ -262,7 +262,7 @@ export function TrainingPeople({ ctx }: { ctx: TrainingContext }) {
             <ul className="divide-y overflow-hidden rounded-lg border bg-card">
               {people.map((p) => (
                 <li key={p.name}>
-                  <button type="button" onClick={() => setPerson(p.name)}
+                  <a href={routeHref(personRoute(p.name))}
                     className="flex w-full items-center gap-3 px-4 py-3 text-left outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset">
                     <UserRound className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
                     <span className="min-w-0 flex-1">
@@ -275,7 +275,7 @@ export function TrainingPeople({ ctx }: { ctx: TrainingContext }) {
                       <span className="text-xs text-warning">Add {GOOD_PHOTOS - p.photos} more for reliable matches</span>
                     )}
                     <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
-                  </button>
+                  </a>
                 </li>
               ))}
             </ul>

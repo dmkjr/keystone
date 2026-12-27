@@ -182,20 +182,20 @@ export function SelectionBar({ queue, children }: { queue: PhotoQueue; children:
   )
 }
 
-export function Tabs<T extends string>({ label, value, onChange, tabs }: {
+/** Tabs are links, so each one has an address and Back returns to the previous one. */
+export function Tabs({ label, value, href, tabs }: {
   label: string
-  value: T
-  onChange: (value: T) => void
-  tabs: { id: T; label: string; count?: number }[]
+  value: string
+  href: (id: string) => string
+  tabs: { id: string; label: string; count?: number }[]
 }) {
   return (
-    <div role="group" aria-label={label} className="flex gap-1 overflow-x-auto border-b">
+    <nav aria-label={label} className="flex gap-1 overflow-x-auto border-b">
       {tabs.map((tab) => (
-        <button
+        <a
           key={tab.id}
-          type="button"
-          aria-pressed={value === tab.id}
-          onClick={() => onChange(tab.id)}
+          href={href(tab.id)}
+          aria-current={value === tab.id ? "page" : undefined}
           className={cn(
             "-mb-px flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50",
             value === tab.id ? "border-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
@@ -203,9 +203,9 @@ export function Tabs<T extends string>({ label, value, onChange, tabs }: {
         >
           {tab.label}
           {tab.count != null && <span className="font-mono text-[11px] font-normal text-muted-foreground tabular">{tab.count}</span>}
-        </button>
+        </a>
       ))}
-    </div>
+    </nav>
   )
 }
 

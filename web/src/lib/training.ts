@@ -154,11 +154,39 @@ export function rangeOf(ids: string[], from: string | null, to: string): string[
   return ids.slice(Math.min(a, b), Math.max(a, b) + 1)
 }
 
-export type TrainingRoute = { page: "people" } | { page: "new" } | { page: "model"; id: string } | { page: "home" }
+export type TrainingRoute =
+  | { page: "home" }
+  | { page: "new" }
+  | { page: "people"; known: boolean; person?: string }
+  | { page: "model"; id: string; view?: string }
+
+function decode(part: string) {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    return part // A hand-edited link with a stray %.
+  }
+}
 
 export function parseRoute(hash: string): TrainingRoute | null {
-  const [root, part] = hash.replace(/^#/, "").split("/")
+  const [root, part, ...rest] = hash.replace(/^#/, "").split("/").map(decode)
   if (root !== "training") return null
-  if (part === "people" || part === "new") return { page: part }
-  return part ? { page: "model", id: part } : { page: "home" }
+  if (!part) return { page: "home" }
+  if (part === "new") return { page: "new" }
+  if (part === "people") return { page: "people", known: rest[0] === "known", person: (rest[0] === "known" && rest[1]) || undefined }
+  return { page: "model", id: part, view: rest[0] || undefined }
+}
+
+export function routeHref(route: TrainingRoute): string {
+  const parts = route.page === "home" ? []
+    : route.page === "new" ? ["new"]
+      : route.page === "people" ? ["people", ...(route.known ? ["known", route.person] : [])]
+        : [route.id, route.view]
+  return ["#training", ...parts.filter((part) => part != null).map((part) => encodeURIComponent(part))].join("/")
+}
+
+/** Opens a training screen. ``replace`` is for a screen that no longer exists, so Back does not return to it. */
+export function openRoute(route: TrainingRoute, { replace = false } = {}) {
+  if (replace) window.location.replace(routeHref(route))
+  else window.location.hash = routeHref(route)
 }

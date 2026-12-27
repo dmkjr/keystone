@@ -15,8 +15,10 @@ import {
   changedSinceTraining,
   classGuess,
   kinds,
+  openRoute,
   percent,
   pointAt,
+  routeHref,
   shortfall,
   trainingRequest,
   type Mode,
@@ -251,14 +253,21 @@ function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: Train
   )
 }
 
-export function TrainingModel({ model, ctx }: { model: Model; ctx: TrainingContext }) {
-  const [view, setView] = useState("new")
+export function TrainingModel({ model, ctx, view: asked = "new" }: { model: Model; ctx: TrainingContext; view?: string }) {
+  // A link can outlive the name it points to.
+  const view = ["mistakes", "skipped"].includes(asked) || model.classes.some((c) => c.id === asked) ? asked : "new"
+  const viewRoute = (id: string) => ({ page: "model", id: model.id, view: id === "new" ? undefined : id }) as const
   const [sort, setSort] = useState<keyof typeof sorts>(model.version ? "unsure" : "recent")
   const [undo, setUndo] = useState<{ ids: string[]; name: string } | null>(null)
   const [title, setTitle] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [uploading, setUploading] = useState<string | null>(null)
   const [panel, setPanel] = useState(false)
+  const [shown, setShown] = useState(view)
+  if (shown !== view) {
+    setShown(view)
+    setUndo(null)
+  }
   const { act, setError, token } = ctx
   const order = model.version ? sort : "recent"
   const queue = usePhotos(token, `model=${model.id}&view=${view}&sort=${order}`, setError)
@@ -367,7 +376,7 @@ export function TrainingModel({ model, ctx }: { model: Model; ctx: TrainingConte
               <>
                 <span>Delete this model and its labels?</span>
                 <Button size="xs" variant="destructive" disabled={ctx.busy} onClick={async () => {
-                  if (await act({ action: "delete", model: model.id, confirm: true })) window.location.hash = "training"
+                  if (await act({ action: "delete", model: model.id, confirm: true })) openRoute({ page: "home" }, { replace: true })
                 }}>Delete</Button>
                 <Button size="xs" variant="ghost" onClick={() => setDeleting(false)}>Keep</Button>
               </>
@@ -388,7 +397,7 @@ export function TrainingModel({ model, ctx }: { model: Model; ctx: TrainingConte
         </Button>
         <div className={cn("min-w-0", panel && "max-lg:hidden")}>
           <Tabs
-            label="Photos" value={view} onChange={(next) => { setView(next); setUndo(null) }}
+            label="Photos" value={view} href={(id) => routeHref(viewRoute(id))}
             tabs={[
               { id: "new", label: "To review", count: Math.max(0, model.waiting) },
               ...model.classes.map((c) => ({ id: c.id, label: c.name, count: c.photos })),
@@ -454,7 +463,7 @@ export function TrainingModel({ model, ctx }: { model: Model; ctx: TrainingConte
           </SelectionBar>
         </div>
         <div className={cn(!panel && "max-lg:hidden")}>
-          <TrainPanel model={model} ctx={ctx} onReviewMistakes={() => { setView("mistakes"); setUndo(null); setPanel(false) }} />
+          <TrainPanel model={model} ctx={ctx} onReviewMistakes={() => { openRoute(viewRoute("mistakes")); setPanel(false) }} />
         </div>
       </div>
     </div>

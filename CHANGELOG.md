@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.25
+
+### Changelog
+
+- New Settings page in the dashboard. Changes are saved over config.yaml, need the admin token, and are undone if Keystone cannot start with them.
+- The camera list and camera count now include every camera seen in the last 7 days.
+
 ## 0.1.24
 
 ### Changelog

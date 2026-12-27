@@ -2,6 +2,14 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.23
+
+### Changelog
+
+- Training: every tab, person and photo group now has its own link, so Back goes one step and reload keeps your place.
+- Faces offered for naming are no longer refused when the saved crop measures slightly smaller or softer than the camera frame.
+- Upstream refresh: the AI Port VA-API relay bitrate is now configurable (#531).
+
 ## 0.1.22
 
 ### Changelog

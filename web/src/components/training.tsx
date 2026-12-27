@@ -8,7 +8,7 @@ import { StatusDot } from "@/components/status"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
-import { kinds, TrainingError, trainingRequest, type Kind, type Mode, type Overview, type TrainingRoute } from "@/lib/training"
+import { kinds, openRoute, TrainingError, trainingRequest, type Kind, type Mode, type Overview, type TrainingRoute } from "@/lib/training"
 
 const REFRESH_MS = 15_000
 const modeTone: Record<Mode, "ok" | "info" | "off"> = { live: "ok", trial: "info", off: "off" }
@@ -60,7 +60,7 @@ function NewModel({ ctx }: { ctx: TrainingContext }) {
   async function create(event: FormEvent) {
     event.preventDefault()
     const done = await ctx.act({ action: "create", name, kind, classes: filled, site })
-    if (done?.result?.id) window.location.hash = `training/${done.result.id}`
+    if (done?.result?.id) openRoute({ page: "model", id: done.result.id }, { replace: true })
   }
   return (
     <form onSubmit={(event) => void create(event)} className="max-w-lg space-y-6">
@@ -238,8 +238,8 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
             <Button size="xs" variant="ghost" onClick={() => setError(null)}>Dismiss</Button>
           </div>
         )}
-        {model ? <TrainingModel key={model.id} model={model} ctx={ctx} />
-          : route.page === "people" ? <TrainingPeople ctx={ctx} />
+        {model ? <TrainingModel key={model.id} model={model} ctx={ctx} view={route.page === "model" ? route.view : undefined} />
+          : route.page === "people" ? <TrainingPeople ctx={ctx} known={route.known} person={route.person} />
             : route.page === "new" ? <NewModel ctx={ctx} />
               : (
                 <div className="max-w-prose space-y-4">

@@ -20,7 +20,7 @@ from PIL import Image
 
 from .config import Config
 from .embedder import Embedder
-from .face import IMAGE_SUFFIXES, DetectedFace, FaceRecognizer, accepted_margin
+from .face import CAMERA_REFERENCE, IMAGE_SUFFIXES, DetectedFace, FaceRecognizer, accepted_margin
 from .training_model import MIN_MOMENTS, Classifier, fit, held_out, report, unit
 from .training_store import KINDS, TrainingStore, clean_name, moment, unpack
 
@@ -513,7 +513,7 @@ class Trainer:
             })
         return {"total": len(rows), "photos": listed}
 
-    def _write_references(self, name: Any, photos: dict[str, bytes]) -> tuple[list[str], list[str]]:
+    def _write_references(self, name: Any, photos: dict[str, bytes], prefix: str) -> tuple[list[str], list[str]]:
         """Add reference photos and keep only those the recognizer can use. Returns (kept, refused)."""
         gallery = self._gallery()
         with gallery.lock:
@@ -521,18 +521,18 @@ class Trainer:
             created = not folder.exists()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             for key, photo in photos.items():
-                path = folder / f"trained-{key}.jpg"
+                path = folder / f"{prefix}{key}.jpg"
                 with open(path, "wb", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
                     stream.write(photo)
             gallery.sync()
             kept, refused = [], []
             for key in photos:
-                entry = gallery.entries.get(f"{folder.name}/trained-{key}.jpg")
+                entry = gallery.entries.get(f"{folder.name}/{prefix}{key}.jpg")
                 if entry is not None and entry.status == "ok":
                     kept.append(key)
                 else:
                     refused.append(key)
-                    (folder / f"trained-{key}.jpg").unlink(missing_ok=True)
+                    (folder / f"{prefix}{key}.jpg").unlink(missing_ok=True)
             if refused:
                 if created and not kept:
                     folder.rmdir()
@@ -543,14 +543,14 @@ class Trainer:
         rows = [r for r in self.store.sample_rows(ids) if r["kind"] == "face" and r["site"] == ""]
         if not rows:
             raise ValueError("These photos are no longer available. Refresh and try again")
-        kept, refused = self._write_references(name, {r["id"]: r["photo"] for r in rows})
+        kept, refused = self._write_references(name, {r["id"]: r["photo"] for r in rows}, CAMERA_REFERENCE)
         self.store.delete_samples(kept)  # The gallery now holds the only copy.
         self.store.dismiss(refused, kind="face")
         return {"added": len(kept), "refused": len(refused)}
 
     def upload_face(self, name: Any, raw: bytes) -> None:
         photo = _read_upload(raw, 1600)
-        _kept, refused = self._write_references(name, {uuid4().hex: photo})
+        _kept, refused = self._write_references(name, {uuid4().hex: photo}, "trained-")
         if refused:
             raise ValueError("No single clear face found. Use a sharp photo of one person")
 

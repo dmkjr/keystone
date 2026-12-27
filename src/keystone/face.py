@@ -51,6 +51,7 @@ LOG = logging.getLogger(__name__)
 FACE_EMBED_DIM = 512
 ALIGNED_FACE_SIZE = 112
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+CAMERA_REFERENCE = "camera-"  # File name prefix of a gallery photo saved from a camera event
 CACHE_VERSION = 2  # v2: native-resolution face sharpness (re-evaluates previously rejected small refs)
 
 # Canonical ArcFace 5-point template for 112x112 crops (left eye, right eye, nose, mouth L/R).
@@ -1851,11 +1852,14 @@ class FaceGallery:
         if best is None:
             return None, reason, 0.0, 0.0
         self.analyzer.embed_detections(img, [best], quality_only=False)
-        if best.face_px < self.config.min_reference_face_px:
+        # A camera face passed the size and sharpness checks in the full frame. Measuring its crop again gives
+        # slightly different numbers, which would refuse a face that was only just good enough.
+        checked = path.name.startswith(CAMERA_REFERENCE)
+        if best.face_px < (self.config.min_face_px if checked else self.config.min_reference_face_px):
             return None, "small", best.face_px, best.score
         if best.score < self.config.min_det_score:
             return None, "low_score", best.face_px, best.score
-        if best.sharpness < self.config.min_sharpness:
+        if not checked and best.sharpness < self.config.min_sharpness:
             return None, "blurry", best.face_px, best.score
         if best.embedding is None:
             return None, "no_embedding", best.face_px, best.score

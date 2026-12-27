@@ -315,6 +315,14 @@ def test_naming_faces_keeps_only_usable_references(people):
     assert [p.name for p in root.iterdir()] == ["Alex Doe"]
 
 
+def test_only_camera_faces_are_marked_as_already_checked(people):
+    trainer, root = people
+    trainer.name_faces("Alex", face(trainer))
+    trainer.upload_face("Sam", jpeg(size=(200, 200)))
+    assert [p.name.split("-")[0] for p in (root / "Alex").iterdir()] == ["camera"]
+    assert [p.name.split("-")[0] for p in (root / "Sam").iterdir()] == ["trained"]
+
+
 def test_refused_first_photo_leaves_no_empty_person(people):
     trainer, root = people
     assert trainer.name_faces("Sam", face(trainer, 1, (50, 50))) == {"added": 0, "refused": 1}

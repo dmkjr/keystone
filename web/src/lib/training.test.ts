@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { blockers, byGuess, changedSinceTraining, classGuess, faceGuess, parseRoute, percent, pointAt, rangeOf, shortfall, type Model, type Photo, type Version } from "./training"
+import { blockers, byGuess, changedSinceTraining, classGuess, faceGuess, parseRoute, percent, pointAt, rangeOf, routeHref, shortfall, type Model, type Photo, type TrainingRoute, type Version } from "./training"
 
 const needs = { minPhotos: 5, minMoments: 3 }
 const cls = (id: string, photos: number, moments = photos, other = false) => ({ id, name: id, other, photos, moments })
@@ -47,8 +47,20 @@ it("routes only training links", () => {
   expect(parseRoute("#services")).toBeNull()
   expect(parseRoute("")).toBeNull()
   expect(parseRoute("#training")).toEqual({ page: "home" })
-  expect(parseRoute("#training/people")).toEqual({ page: "people" })
   expect(parseRoute("#training/abc")).toEqual({ page: "model", id: "abc" })
+  expect(parseRoute("#training/people/known/50%")).toEqual({ page: "people", known: true, person: "50%" })
+})
+
+it.each<TrainingRoute>([
+  { page: "home" },
+  { page: "new" },
+  { page: "people", known: false },
+  { page: "people", known: true },
+  { page: "people", known: true, person: "Zoë O'Neil / 50%" },
+  { page: "model", id: "abc" },
+  { page: "model", id: "abc", view: "mistakes" },
+])("links to every screen and back: %j", (route) => {
+  expect(parseRoute(routeHref(route))).toEqual(route)
 })
 
 describe("agreeing with guesses", () => {

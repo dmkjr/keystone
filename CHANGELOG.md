@@ -2,6 +2,13 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.24
+
+### Changelog
+
+- Training API: connected systems can list recognized-people matches, continuing from the last match id they read.
+- Training API: uploading a person photo now returns the file name it was stored under.
+
 ## 0.1.23
 
 ### Changelog

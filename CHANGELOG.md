@@ -2,6 +2,12 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.26
+
+### Changelog
+
+- Settings: changing a service or its address now asks for the API key again, and a key set on the server is never sent to an address entered in the dashboard.
+
 ## 0.1.25
 
 ### Changelog

@@ -319,7 +319,8 @@ def test_naming_faces_keeps_only_usable_references(people):
 def test_only_camera_faces_are_marked_as_already_checked(people):
     trainer, root = people
     trainer.name_faces("Alex", face(trainer))
-    trainer.upload_face("Sam", jpeg(size=(200, 200)))
+    file = trainer.upload_face("Sam", jpeg(size=(200, 200)))
+    assert (root / "Sam" / file).is_file()
     assert [p.name.split("-")[0] for p in (root / "Alex").iterdir()] == ["camera"]
     assert [p.name.split("-")[0] for p in (root / "Sam").iterdir()] == ["trained"]
 
@@ -385,6 +386,8 @@ async def test_recognized_people_are_shared_once_and_improve(people, config):
         alex, sam = await after(0)
         assert (alex["name"], alex["similarity"], alex["frames"], alex["captured"]) == ("Alex", 0.6, 2, 2000)
         assert await after(sam["id"]) == []
+        response = await client.get("/api/training/matches?after=99", headers=TOKEN)
+        assert (await response.json())["latest"] >= sam["id"]
         # A worse look at the same event changes nothing. A better one is sent again.
         trainer.observe(None, "cam", "evt", [], matches=[match("Alex", 0.55)])
         await trainer.close()

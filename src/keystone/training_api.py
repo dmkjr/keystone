@@ -81,7 +81,10 @@ def register_training_routes(
 
     async def get_matches(request: web.Request) -> Any:
         after = max(0, int(request.query.get("after", "0")))
-        return {"matches": await asyncio.to_thread(store.matches, after, _MAX_SELECTION)}
+        return {
+            "matches": await asyncio.to_thread(store.matches, after, _MAX_SELECTION),
+            "latest": await asyncio.to_thread(store.last_match),
+        }
 
     async def change(request: web.Request) -> Any:
         data = await request.json()
@@ -144,9 +147,8 @@ def register_training_routes(
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise ValueError("Use a photo under 15 MB")
         if "person" in q:
-            await asyncio.to_thread(trainer.upload_face, q["person"], bytes(raw))
-        else:
-            await trainer.upload(q["model"], q["class"], bytes(raw))
+            return {"ok": True, "file": await asyncio.to_thread(trainer.upload_face, q["person"], bytes(raw))}
+        await trainer.upload(q["model"], q["class"], bytes(raw))
         return {"ok": True}
 
     async def upkeep(_app: web.Application):

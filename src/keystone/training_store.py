@@ -165,6 +165,12 @@ class TrainingStore:
                 "WHERE site='' AND id>? ORDER BY id LIMIT ?", (after, limit),
             )]
 
+    def last_match(self) -> int:
+        """The last match id ever given out. Lower than a reader has seen means this store was replaced."""
+        with self.transaction() as db:
+            row = db.execute("SELECT seq FROM sqlite_sequence WHERE name='matches'").fetchone()
+            return row[0] if row else 0
+
     def rename_matches(self, old: str, new: str) -> None:
         with self.transaction() as db:
             db.execute("UPDATE OR REPLACE matches SET name=? WHERE name=?", (new, old))

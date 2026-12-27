@@ -572,11 +572,13 @@ class Trainer:
         self.store.dismiss(refused, kind="face")
         return {"added": len(kept), "refused": len(refused)}
 
-    def upload_face(self, name: Any, raw: bytes) -> None:
+    def upload_face(self, name: Any, raw: bytes) -> str:
+        """Add one photo of a person. Returns its file name, which deletes it again."""
         photo = _read_upload(raw, 1600)
-        _kept, refused = self._write_references(name, {uuid4().hex: photo}, "trained-")
-        if refused:
+        kept, _refused = self._write_references(name, {uuid4().hex: photo}, "trained-")
+        if not kept:
             raise ValueError("No single clear face found. Use a sharp photo of one person")
+        return f"trained-{kept[0]}.jpg"
 
     def merge_people(self, source: Any, target: Any) -> None:
         """Move every photo to ``target``. Also renames, when ``target`` is new."""

@@ -63,7 +63,7 @@ Select **Settings** at the top of the dashboard, or **Turn on** on a service car
 - Changes are stored in `settings.json` in `state_dir`, readable only by the Keystone user. They take priority over `config.yaml` and `KEYSTONE_*` variables. Select **Use that** under a changed setting to return to the server's own value.
 - If Keystone cannot start with your changes, it goes back to the last settings that worked and shows the reason.
 - To drop every change, stop Keystone, delete `settings.json` and start it again.
-- Saved API keys are never shown again. If you change a service's address, enter its key again, so a stored key is never sent somewhere new.
+- Saved API keys are never shown again. If you change a service or its address, enter its key again, so a stored key is never sent somewhere new.
 - Addresses, ports, file locations and dashboard access can only be changed in `config.yaml`, so a mistake cannot lock you out.
 
 ### Settings [#web-settings]

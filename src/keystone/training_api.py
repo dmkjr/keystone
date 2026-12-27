@@ -79,6 +79,13 @@ def register_training_routes(
             page = await asyncio.to_thread(trainer.face_page, like, offset)
         return page | {"photos": _with_images(page["photos"])}
 
+    async def get_matches(request: web.Request) -> Any:
+        after = max(0, int(request.query.get("after", "0")))
+        return {
+            "matches": await asyncio.to_thread(store.matches, after, _MAX_SELECTION),
+            "latest": await asyncio.to_thread(store.last_match),
+        }
+
     async def change(request: web.Request) -> Any:
         data = await request.json()
         if not isinstance(data, dict):
@@ -140,9 +147,8 @@ def register_training_routes(
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise ValueError("Use a photo under 15 MB")
         if "person" in q:
-            await asyncio.to_thread(trainer.upload_face, q["person"], bytes(raw))
-        else:
-            await trainer.upload(q["model"], q["class"], bytes(raw))
+            return {"ok": True, "file": await asyncio.to_thread(trainer.upload_face, q["person"], bytes(raw))}
+        await trainer.upload(q["model"], q["class"], bytes(raw))
         return {"ok": True}
 
     async def upkeep(_app: web.Application):
@@ -162,5 +168,6 @@ def register_training_routes(
     app.cleanup_ctx.append(upkeep)
     app.router.add_get("/api/training", guarded(get_overview))
     app.router.add_post("/api/training", guarded(change))
+    app.router.add_get("/api/training/matches", guarded(get_matches))
     app.router.add_get("/api/training/photos", guarded(get_photos))
     app.router.add_post("/api/training/photos", guarded(upload))

@@ -92,7 +92,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
-| `/api/training`, `/api/training/photos` | [Training](/docs/features/training/) data. Always requires `web.admin_token` in `x-token`, over HTTPS or loopback |
+| `/api/training`, `/api/training/photos`, `/api/training/matches?after={id}` | [Training](/docs/features/training/) data, and who was recognized in recent events. Always requires `web.admin_token` in `x-token`, over HTTPS or loopback |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 

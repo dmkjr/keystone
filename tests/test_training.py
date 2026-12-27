@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 from keystone.config import Config
+from keystone.face import FaceMatch
 from keystone.training import MIN_PHOTOS, Observation, Trainer
 from keystone.training_model import THRESHOLDS, Classifier, fit, held_out, report
 from keystone.training_store import TrainingStore
@@ -318,7 +319,8 @@ def test_naming_faces_keeps_only_usable_references(people):
 def test_only_camera_faces_are_marked_as_already_checked(people):
     trainer, root = people
     trainer.name_faces("Alex", face(trainer))
-    trainer.upload_face("Sam", jpeg(size=(200, 200)))
+    file = trainer.upload_face("Sam", jpeg(size=(200, 200)))
+    assert (root / "Sam" / file).is_file()
     assert [p.name.split("-")[0] for p in (root / "Alex").iterdir()] == ["camera"]
     assert [p.name.split("-")[0] for p in (root / "Sam").iterdir()] == ["trained"]
 
@@ -366,6 +368,43 @@ def test_people_changes_stay_inside_the_gallery(people, tmp_path):
     assert not list(root.iterdir())
 
 
+def match(name, similarity, frame_ts=1000):
+    return FaceMatch(name, similarity, 0.2, None, frame_ts=frame_ts)
+
+
+async def test_recognized_people_are_shared_once_and_improve(people, config):
+    trainer, root = people
+    trainer.observe(None, "cam", "evt", [], matches=[match("Alex", 0.5), match("Alex", 0.6, 2000), match("Sam", 0.7)])
+    trainer.observe("branch", "cam", "evt", [], matches=[match("Alex", 0.9)])
+    await trainer.close()
+    app = create_status_app(dict, list, config=config, trainer=trainer)
+    async with TestClient(TestServer(app)) as client:
+        async def after(last):
+            response = await client.get(f"/api/training/matches?after={last}", headers=TOKEN)
+            return (await response.json())["matches"]
+
+        alex, sam = await after(0)
+        assert (alex["name"], alex["similarity"], alex["frames"], alex["captured"]) == ("Alex", 0.6, 2, 2000)
+        assert await after(sam["id"]) == []
+        response = await client.get("/api/training/matches?after=99", headers=TOKEN)
+        assert (await response.json())["latest"] >= sam["id"]
+        # A worse look at the same event changes nothing. A better one is sent again.
+        trainer.observe(None, "cam", "evt", [], matches=[match("Alex", 0.55)])
+        await trainer.close()
+        assert await after(sam["id"]) == []
+        trainer.observe(None, "cam", "evt", [], matches=[match("Alex", 0.8)])
+        await trainer.close()
+        assert [m["similarity"] for m in await after(sam["id"])] == [0.8]
+
+        # Later corrections apply to names not read yet.
+        for name in ("Alex", "Sam"):
+            (root / name).mkdir()
+            (root / name / "01.jpg").write_bytes(jpeg())
+        trainer.merge_people("Alex", "Alex Doe")
+        trainer.delete_person("Sam")
+        assert [m["name"] for m in await after(0)] == ["Alex Doe"]
+
+
 # -- dashboard -----------------------------------------------------------------------
 
 
@@ -373,7 +412,7 @@ async def test_every_route_needs_the_token(trainer, config):
     app = create_status_app(dict, list, config=config, trainer=trainer)
     async with TestClient(TestServer(app)) as client:
         assert (await client.get("/api/training", headers=TOKEN)).status == 200
-        for method, url in (("get", "/api/training"), ("get", "/api/training/photos"),
+        for method, url in (("get", "/api/training"), ("get", "/api/training/photos"), ("get", "/api/training/matches"),
                             ("post", "/api/training"), ("post", "/api/training/photos")):
             assert (await client.request(method, url)).status == 401
             # Repeated wrong tokens reach the shared lockout, which also refuses.

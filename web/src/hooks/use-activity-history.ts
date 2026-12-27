@@ -98,6 +98,8 @@ export function useActivityHistory(
     counts: page?.counts ?? (result?.range === range ? result.page.counts : null),
     incomplete: !useLocalEvents && result?.range === range && Boolean(result.page.incomplete),
     cameraCounts: result?.range === range ? result.page.cameraCounts : null,
+    /** Null until the first answer. */
+    cameras: (useLocalEvents ? page?.cameras : result?.page.cameras) ?? null,
     error: !useLocalEvents && failedUrl === url,
     fallback,
     range, category, query,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { AlertTriangle, Cpu, GraduationCap, Monitor, Moon, Pause, Play, RefreshCw, Sun } from "lucide-react"
+import { AlertTriangle, Cpu, GraduationCap, Monitor, Moon, Pause, Play, RefreshCw, Settings as SettingsIcon, Sun } from "lucide-react"
 import { cn } from "cn"
 
 import { SoftBadge, StatusDot } from "@/components/status"
@@ -310,7 +310,7 @@ export function SiteHeader({
   theme,
   setTheme,
   sections,
-  training,
+  page,
 }: {
   appName: string
   version: string
@@ -323,8 +323,8 @@ export function SiteHeader({
   theme: ThemePreference
   setTheme: (p: ThemePreference) => void
   sections: NavSection[]
-  /** Whether the training page is open. Undefined hides the link. */
-  training?: boolean
+  /** The page that is open. Undefined hides the links to the others. */
+  page?: "dashboard" | "training" | "settings"
 }) {
   return (
     <header className="sticky top-0 z-40 border-b bg-background/85 backdrop-blur-md backdrop-saturate-150">
@@ -337,15 +337,15 @@ export function SiteHeader({
           v{version}
         </SoftBadge>
         {/* Remounted with the dashboard, whose sections it watches. */}
-        <SectionNav key={String(Boolean(training))} sections={sections} />
-        <div className="ml-auto flex items-center gap-1.5">
-          {training !== undefined && (
-            <Button asChild variant={training ? "secondary" : "ghost"} size="sm">
-              <a href="#training" aria-current={training ? "page" : undefined}>
-                <GraduationCap className="size-3.5" strokeWidth={1.75} /> Training
+        <SectionNav key={String(page)} sections={sections} />
+        <div className="ml-auto flex items-center gap-1 sm:gap-1.5">
+          {page && ([["training", "Training", GraduationCap], ["settings", "Settings", SettingsIcon]] as const).map(([id, label, Icon]) => (
+            <Button key={id} asChild variant={page === id ? "secondary" : "ghost"} size="sm">
+              <a href={`#${id}`} aria-label={label} aria-current={page === id ? "page" : undefined}>
+                <Icon className="size-3.5" strokeWidth={1.75} /> <span className="max-sm:hidden">{label}</span>
               </a>
             </Button>
-          )}
+          ))}
           <div className="hidden md:block">
             <AccelerationPopover accel={accel} />
           </div>

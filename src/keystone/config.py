@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import yaml
@@ -31,6 +31,9 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+if TYPE_CHECKING:
+    from .settings import SettingsState
 
 LOG = logging.getLogger(__name__)
 
@@ -799,6 +802,8 @@ class Config:
     # Raw config.yaml `sites:` mapping, kept so a dashboard PUT (which writes only
     # the sites.json overlay) cannot drop hand-written sites.
     sites_file_mapping: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    # What load_config applied from the dashboard's Settings page.
+    settings_state: SettingsState | None = field(default=None, repr=False, compare=False)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -1836,24 +1841,20 @@ def read_sites_overlay(state_dir: Path) -> dict[str, Any]:
     )
 
 
-def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
-    """Atomically persist the sites overlay (temp file + rename) for the GUI to own."""
-    path = sites_overlay_path(Path(state_dir))
+def write_private_json(path: Path, document: dict[str, Any]) -> None:
+    """Atomically replace a file that only Keystone may read, from the moment it exists."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
-    payload = json.dumps({"sites": sites}, indent=2, sort_keys=True).encode("utf-8")
-    # 0o600 like DeviceStateStore._save_state: sites.json carries console
-    # IPs, adoption CIDRs and MACs that must not be world-readable.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(document, out, indent=2, sort_keys=True)
     tmp.replace(path)
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+
+
+def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
+    """Persist the sites overlay for the GUI to own. It carries console IPs, adoption CIDRs and MACs."""
+    write_private_json(sites_overlay_path(Path(state_dir)), {"sites": sites})
 
 
 def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
@@ -1991,6 +1992,8 @@ def load_config(
     yaml_warnings: list[str] | None = None,
 ) -> Config:
     """Load config and log unknown YAML keys, or collect warnings for startup logging."""
+    from .settings import apply_settings
+
     cfg = Config()
     raw: dict[str, Any] = {}
     path_str = (
@@ -2024,7 +2027,7 @@ def load_config(
 
     if not use_env:
         _apply_sites_overlay(cfg)
-        return cfg.resolve_defaults()
+        return apply_settings(cfg)
 
     # Environment variable overrides (all keyed through brand.env_var)
     env_map: list[tuple[str, Any, str, Any]] = [
@@ -2353,4 +2356,4 @@ def load_config(
             setattr(target, attr, value)
 
     _apply_sites_overlay(cfg)
-    return cfg.resolve_defaults()
+    return apply_settings(cfg)

@@ -6,6 +6,7 @@ import { Cameras } from "@/components/cameras"
 import { Sites } from "@/components/sites"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
+import { Settings } from "@/components/settings"
 import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
@@ -16,7 +17,9 @@ import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import { animalCameras, type AnimalSummary } from "@/lib/animals"
 import type { FeedItem, ServiceId } from "@/lib/derive"
-import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth, resolveCameraName } from "@/lib/derive"
+import { deriveCameras, deriveServices, detectAcceleration, keyCameras, mergeFeed, overallHealth, resolveCameraName } from "@/lib/derive"
+import { RANGES } from "@/lib/activity-history"
+import { parseSettingsRoute } from "@/lib/settings"
 import { parseRoute } from "@/lib/training"
 
 export default function App() {
@@ -39,6 +42,11 @@ export default function App() {
     [status, events, feed, showAnimals, animals],
   )
   const cameras = useMemo(() => deriveCameras(status), [status])
+  const seen = useMemo(
+    () => history.cameras && keyCameras(history.cameras, cameras, status.cameras),
+    [history.cameras, cameras, status.cameras],
+  )
+  const period = RANGES[history.range].label
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
 
@@ -59,14 +67,15 @@ export default function App() {
     window.addEventListener("hashchange", onHash)
     return () => window.removeEventListener("hashchange", onHash)
   }, [])
-  // A demo or a static snapshot has no server to train on.
+  // A demo or a static snapshot has no server to train or change.
   const route = localHistory ? null : parseRoute(hash)
-  const onTraining = route !== null
+  const settings = localHistory ? null : parseSettingsRoute(hash)
+  const page = route ? "training" : settings ? "settings" : "dashboard"
   useEffect(() => {
-    // The dashboard sections are not on the page while training is open, so the browser cannot scroll to them itself.
-    if (onTraining) window.scrollTo(0, 0)
+    // The dashboard sections are not on the page while another page is open, so the browser cannot scroll to them itself.
+    if (page !== "dashboard") window.scrollTo(0, 0)
     else if (window.location.hash) document.getElementById(window.location.hash.slice(1))?.scrollIntoView()
-  }, [onTraining])
+  }, [page])
   const cameraName = useCallback((id: string) => resolveCameraName(id, undefined, status.cameras), [status.cameras])
 
   return (
@@ -81,7 +90,7 @@ export default function App() {
           setLive={data.setLive}
           lastUpdated={data.lastUpdated}
           refresh={() => { data.refresh(); history.refresh() }}
-          training={localHistory ? undefined : onTraining}
+          page={localHistory ? undefined : page}
           theme={preference}
           setTheme={setPreference}
           sections={[
@@ -92,11 +101,21 @@ export default function App() {
             { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
         />
-        {route ? (
+        {page !== "dashboard" ? (
         <main className="mx-auto min-h-[calc(100svh-10rem)] max-w-[1200px] px-4 py-6 sm:px-6">
           {data.connection === "connecting"
             ? <p role="status" className="mt-10 text-center text-sm text-muted-foreground">Connecting to Keystone…</p>
-            : <Training
+            : settings ? (
+              <Settings
+                page={settings.page}
+                writable={Boolean(status.sitesWritable)}
+                token={data.adminToken}
+                onToken={data.setAdminToken}
+                cameras={[...cameras, ...(seen ?? [])]}
+                now={now}
+                onSaved={data.refresh}
+              />
+            ) : route && <Training
                 enabled={Boolean(status.training?.enabled)}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
@@ -110,6 +129,8 @@ export default function App() {
             status={status}
             health={health}
             cameras={cameras}
+            seen={seen}
+            period={period}
             history={data.history}
             lastUpdated={data.lastUpdated}
             generatedAt={data.connection === "snapshot" ? data.generatedAt : null}
@@ -118,7 +139,7 @@ export default function App() {
             now={now}
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
-          <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+          <Services services={services} editable={!localHistory} onOpen={(s) => setOpenServiceId(s.id)} />
           <Sites
             sites={status.sites ?? []}
             connected={data.connection === "live" ? status.control?.sitesConnected : undefined}
@@ -129,6 +150,10 @@ export default function App() {
           />
           <Cameras
             cameras={cameras}
+            seen={seen}
+            now={now}
+            editable={!localHistory}
+            period={period}
             aiportEnabled={Boolean(status.aiport?.enabled)}
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
@@ -149,7 +174,7 @@ export default function App() {
           demoLink={data.demo ? (data.demo.link ?? null) : undefined}
         />
       </div>
-      <ServiceSheet service={openService} onOpenChange={(open) => !open && setOpenServiceId(null)} />
+      <ServiceSheet service={openService} editable={!localHistory} onOpenChange={(open) => !open && setOpenServiceId(null)} />
       <EventSheet item={openEvent} onOpenChange={(open) => !open && setOpenEvent(null)} />
     </TooltipProvider>
   )

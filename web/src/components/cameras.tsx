@@ -9,9 +9,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { HistoryRange } from "@/lib/activity-history"
 import { RANGES } from "@/lib/activity-history"
-import type { CameraView, DetectionKey } from "@/lib/derive"
+import type { CameraView, DetectionKey, KeyCamera } from "@/lib/derive"
 import { cameraTotals } from "@/lib/derive"
-import { fmtBytes, fmtInt } from "@/lib/format"
+import { fmtBytes, fmtInt, fmtRelative } from "@/lib/format"
 
 const DETECTION_META: Record<DetectionKey, { icon: LucideIcon; label: string }> = {
   person: { icon: User, label: "Person" },
@@ -91,36 +91,87 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+const head = "h-10 text-xs font-medium text-muted-foreground"
+const number = "text-right font-mono text-xs tabular"
+
+function SeenCameras({ cameras, period, now, editable }: { cameras: KeyCamera[]; period: string; now: number; editable: boolean }) {
+  const unnamed = cameras.some((cam) => cam.name === cam.id)
+  return (
+    <div className="space-y-2">
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className={cn(head, "pl-4")}>Camera</TableHead>
+              <TableHead className={cn(head, "text-right")}>Last event</TableHead>
+              <TableHead className={cn(head, "text-right max-sm:hidden")}>With faces</TableHead>
+              <TableHead className={cn(head, "text-right max-sm:hidden")}>With plates</TableHead>
+              <TableHead className={cn(head, "pr-4 text-right")} title={period}>Events</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {cameras.map((cam) => (
+              <TableRow key={cam.id} className="h-12">
+                <TableCell className="max-w-40 pl-4 sm:max-w-72">
+                  <p className={cn("truncate font-medium", cam.name === cam.id && "font-mono text-xs")}>{cam.name}</p>
+                </TableCell>
+                <TableCell className={number}>{fmtRelative(cam.lastSeen, now)}</TableCell>
+                <TableCell className={cn(number, "max-sm:hidden")}>{fmtInt(cam.faces)}</TableCell>
+                <TableCell className={cn(number, "max-sm:hidden")}>{fmtInt(cam.plates)}</TableCell>
+                <TableCell className={cn(number, "pr-4")}>{fmtInt(cam.events)}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        Cameras with an event in the last 7 days. Counts are for the {period.toLowerCase()}.
+        {unnamed && editable && <> <a href="#settings/cameras" className="font-medium text-foreground underline underline-offset-4">Name your cameras</a></>}
+      </p>
+    </div>
+  )
+}
+
+export function Cameras({ cameras, seen, now, editable, aiportEnabled, period, range, cameraCounts, incomplete }: {
+  /** Paired to the virtual AI Port. */
   cameras: CameraView[]
+  /** Analyzed for Protect through the AI Key. Null until known. */
+  seen: KeyCamera[] | null
+  now: number
+  editable: boolean
   aiportEnabled: boolean
+  /** The period the counts cover, in words. */
+  period: string
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
 }) {
   const totals = cameraTotals(cameras)
+  const hasSeen = Boolean(seen?.length)
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
         title="Cameras"
-        meta={cameras.length ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined}
+        meta={cameras.length ? `AI Port: ${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined}
       />
-      {cameras.length === 0 ? (
+      {seen && hasSeen && <SeenCameras cameras={seen} period={period} now={now} editable={editable} />}
+      {seen && !hasSeen && cameras.length === 0 && (
         <Empty className="border bg-card">
           <EmptyHeader>
             <EmptyMedia variant="icon">
               <Cctv strokeWidth={1.75} />
             </EmptyMedia>
-            <EmptyTitle>No paired cameras</EmptyTitle>
+            <EmptyTitle>No cameras yet</EmptyTitle>
             <EmptyDescription>
               {aiportEnabled
                 ? "Adopt the virtual AI Port in UniFi Protect and pair ONVIF cameras to it. They’ll show up here."
-                : "The virtual AI Port is off. Set aiport.enabled: true to run smart detections on ONVIF cameras."}
+                : "Cameras show up here after their first event in the last 7 days. Cameras not made by UniFi also need the virtual AI Port."}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
-      ) : (
-        <div className="overflow-hidden rounded-lg border bg-card">
+      )}
+      {cameras.length > 0 && (
+        <div className={cn("overflow-hidden rounded-lg border bg-card", hasSeen && "mt-4")}>
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">

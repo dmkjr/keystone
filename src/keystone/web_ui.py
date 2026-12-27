@@ -54,6 +54,7 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+from .settings_api import register_settings_routes
 from .training import Trainer
 from .training_api import register_training_routes
 
@@ -338,6 +339,7 @@ def create_status_app(
     event_clips: EventClips | None = None,
     animal_shadow: AnimalShadow | None = None,
     trainer: Trainer | None = None,
+    restart: Callable[[], None] | None = None,
     allowed_clients: Iterable[str] = (),
     perception: PerceptionService | None = None,
     external_origin: str = "",
@@ -678,10 +680,10 @@ def create_status_app(
         LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
         return web.json_response({"sites": _sites_snapshot(full=True), "authorized": True}, headers={"Cache-Control": "no-store"})
 
-    async def authorize_training(request: web.Request) -> None:
-        # Photos of people are at least as sensitive as site topology, so reads are gated too.
+    async def authorize_admin(request: web.Request) -> None:
+        # Photos of people and settings are at least as sensitive as site topology, so reads are gated too.
         if not _sites_write_allowed_from(request):
-            raise web.HTTPForbidden(text="Teaching Keystone requires HTTPS or a loopback connection")
+            raise web.HTTPForbidden(text="This page requires HTTPS or a loopback connection")
         if not await _sites_token_ok(request):
             raise web.HTTPUnauthorized(text="Missing or incorrect admin token")
 
@@ -689,8 +691,10 @@ def create_status_app(
         _animal_routes(app, animal_shadow)
     if trainer is not None:
         register_training_routes(
-            app, trainer, authorize_training, lambda: sorted(config.sites) if config else [],
+            app, trainer, authorize_admin, lambda: sorted(config.sites) if config else [],
         )
+    if config is not None:
+        register_settings_routes(app, config, authorize_admin, restart)
     app.router.add_get("/", index)
     app.router.add_get("/api/sites", api_sites)
     app.router.add_put("/api/sites", api_sites_write)

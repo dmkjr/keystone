@@ -30,12 +30,15 @@ from .config import (
 from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
+from .settings import confirm_start, undo_failed_start
 from .tls import (
     cert_fingerprint_sha256,
     fetch_peer_certificate_der,
     load_or_pin_fingerprint,
     normalize_fingerprint,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 def _setup_logging(level: str) -> None:
@@ -61,8 +64,26 @@ def _load_cli_config(
     return cfg
 
 
-async def _run_daemon(config: Config) -> None:
-    runtime = KeystoneRuntime(config)
+def _restart_process() -> None:
+    """Start again with the current settings, whether or not a supervisor is watching."""
+    if sys.platform == "darwin" and os.getppid() == 1:
+        # launchd hands over TCP 443 only to a process it starts itself.
+        exit_for_restart()
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+
+
+async def _run_daemon(config: Config) -> bool:
+    """Run until stopped. Returns whether Keystone should start again."""
+    restarting = False
+
+    def restart() -> None:
+        nonlocal restarting
+        restarting = True
+        stop_event.set()
+
+    runtime = KeystoneRuntime(config, restart=restart)
     # Only the daemon exits on GPU loss (its supervisor restarts it); tools and tests don't.
     GPU_WATCHDOG.handler = exit_for_restart
     stop_event = asyncio.Event()
@@ -75,7 +96,16 @@ async def _run_daemon(config: Config) -> None:
             pass
 
     with prevent_idle_sleep():
-        await runtime.start()
+        try:
+            await runtime.start()
+        except Exception as exc:
+            if not undo_failed_start(config, exc):
+                raise
+            return True
+        try:
+            confirm_start(config)
+        except OSError as exc:
+            LOG.warning("Could not record that these settings work (%s)", type(exc).__name__)
         try:
             await stop_event.wait()
             # A deliberate stop/restart (SIGTERM/SIGINT) means "try the GPU again" next time;
@@ -83,6 +113,7 @@ async def _run_daemon(config: Config) -> None:
             GPU_WATCHDOG.clear_history()
         finally:
             await runtime.stop()
+    return restarting
 
 
 def _cmd_trust(args: argparse.Namespace) -> int:
@@ -820,7 +851,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_faces(args)
     if args.subcommand == "run":
         cfg = _load_cli_config(args.config, report_env=True)
-        asyncio.run(_run_daemon(cfg))
+        if asyncio.run(_run_daemon(cfg)):
+            _restart_process()
         return 0
     return 1
 

@@ -7,7 +7,7 @@ import { Sparkline } from "@/components/sparkline"
 import { StatusBadge, toneText } from "@/components/status"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Sample } from "@/hooks/use-keystone-data"
-import type { AccelView, CameraView, HealthView, ServiceView } from "@/lib/derive"
+import type { AccelView, CameraView, HealthView, KeyCamera, ServiceView } from "@/lib/derive"
 import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER, overviewSummary } from "@/lib/derive"
 import { fmtInt, fmtLatency, fmtRelative, fmtShortDateTime, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
@@ -51,6 +51,8 @@ export function Overview({
   status,
   health,
   cameras,
+  seen,
+  period,
   history,
   lastUpdated,
   generatedAt,
@@ -62,6 +64,8 @@ export function Overview({
   status: KeystoneStatus
   health: HealthView
   cameras: CameraView[]
+  seen: KeyCamera[] | null
+  period: string
   history: Sample[]
   lastUpdated: number | null
   generatedAt: number | null
@@ -138,7 +142,7 @@ export function Overview({
         </div>
       )}
 
-      <StatTiles status={status} cameras={cameras} history={history} snapshot={Boolean(generatedAt)} />
+      <StatTiles status={status} cameras={cameras} seen={seen} period={period} history={history} snapshot={Boolean(generatedAt)} />
     </section>
   )
 }
@@ -186,11 +190,15 @@ function rate(history: Sample[], key: "frames" | "events" | "captions"): number[
 function StatTiles({
   status,
   cameras,
+  seen,
+  period,
   history,
   snapshot,
 }: {
   status: KeystoneStatus
   cameras: CameraView[]
+  seen: KeyCamera[] | null
+  period: string
   history: Sample[]
   snapshot: boolean
 }) {
@@ -201,16 +209,22 @@ function StatTiles({
   const done = num(wrk.completed)
   const failed = num(wrk.failed)
   const ap = status.aiport ?? {}
+  const total = (key: "events" | "faces" | "plates") => seen ? fmtInt(seen.reduce((sum, cam) => sum + cam[key], 0)) : "—"
+  const count = totals.count + (seen?.length ?? 0)
+  // Without the AI Port, its counters say nothing about the cameras Protect sends.
+  const hasPort = Boolean(ap.enabled)
+  let heard: string | undefined
+  if (totals.count) heard = `${totals.count} on the AI Port · ${totals.streaming} streaming`
+  else if (seen) heard = `${count ? "With" : "None with"} events in the last 7 days`
 
   return (
     <div className="mt-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
       <Tile
         label="Cameras"
-        value={fmtInt(totals.count)}
-        unit={totals.count ? "paired" : undefined}
-        sub={totals.count ? `${totals.streaming} streaming · ${totals.bytesLabel} relayed` : "No AI Port cameras yet"}
+        value={seen || totals.count ? fmtInt(count) : "—"}
+        sub={heard}
       />
-      <Tile
+      {!hasPort ? <Tile label="Events" value={total("events")} sub={period} /> : <Tile
         label="Frames analyzed"
         value={currentFps != null ? currentFps.toFixed(1) : fmtInt(totals.frames)}
         unit={currentFps != null ? "fps" : undefined}
@@ -223,7 +237,7 @@ function StatTiles({
         }
       >
         {fps.length >= 2 && <Sparkline values={fps} className="mt-2" label="Frames analyzed per second" />}
-      </Tile>
+      </Tile>}
       <Tile
         label="Captions"
         value={fmtInt(done)}
@@ -231,11 +245,16 @@ function StatTiles({
         tone={captionFailureStreak(wrk) >= JOB_FAILING_AFTER ? "error" : undefined}
         sub={`${fmtLatency(wrk.avgLatencyMs)} avg${failed ? ` · ${fmtInt(failed)} failed` : ""}`}
       />
-      <Tile
+      {!hasPort ? (
+        <Tile
+          label="Events with faces" value={total("faces")}
+          sub={`${total("plates")} with plates · ${period.toLowerCase()}`}
+        />
+      ) : <Tile
         label="Smart detections since startup"
         value={fmtInt(ap.totalSmartEvents)}
         sub={`${fmtInt(ap.totalAudioEvents)} audio · ${fmtInt(ap.totalFaces)} faces · ${fmtInt(ap.totalPlates)} plates`}
-      />
+      />}
     </div>
   )
 }

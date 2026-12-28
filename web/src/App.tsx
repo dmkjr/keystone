@@ -94,6 +94,9 @@ export default function App() {
             onSave={data.saveSite}
             adminToken={data.adminToken}
             onTokenChange={data.setAdminToken}
+            session={data.session}
+            onLogin={async (u, p) => { await data.login(u, p) }}
+            onLogout={() => void data.logout(data.session)}
           />
           <Cameras
             cameras={cameras}

@@ -590,10 +590,14 @@ class NotifierConfig:
 
 @dataclass
 class UserConfig:
-    """A Keystone dashboard user account."""
+    """A Keystone dashboard user account.
+
+    password_hash is a PBKDF2-SHA256 record produced by auth.hash_password_sync:
+    {"salt": "<hex>", "hash": "<hex>"}. Plaintext passwords are never stored.
+    """
     username: str = ""
-    password_hash: str = ""  # bcrypt or argon2 hash
-    role: str = "admin"  # admin | viewer (future: per-site roles)
+    password_hash: dict[str, str] = field(default_factory=dict)
+    role: str = "admin"  # admin | viewer
 
 
 @dataclass
@@ -1750,7 +1754,19 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
         if value is None:
             continue
         current = getattr(obj, key)
-        if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+        if isinstance(obj, Config) and key == "web" and isinstance(value, dict) and "users" in value:
+            # web.users is a list of user mappings; _merge_dict cannot parse lists.
+            users_raw = value.get("users") or []
+            parsed_users = []
+            for entry in users_raw:
+                if not isinstance(entry, dict):
+                    unknown_keys.append(f"{prefix}web.users")
+                    continue
+                u = UserConfig()
+                _merge_dict(u, entry, unknown_keys, f"{prefix}web.users.")
+                parsed_users.append(u)
+            _merge_dict(obj.web, {k: v for k, v in value.items() if k != "users"}, unknown_keys, f"{prefix}web.")
+        elif isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
             setattr(obj, key, _parse_cameras(value, unknown_keys))
         elif isinstance(obj, Config) and key == "sites" and isinstance(value, dict):
             setattr(obj, key, _parse_sites(value))

@@ -28,13 +28,16 @@ function listInput(form: FormData, name: string) {
   return String(form.get(name) ?? "").split(/[\s,]+/).filter(Boolean)
 }
 
-export function Sites({ sites, connected, canWrite, onSave, adminToken, onTokenChange }: {
+export function Sites({ sites, connected, canWrite, onSave, adminToken, onTokenChange, session, onLogin, onLogout }: {
   sites: Site[]
   connected?: Record<string, boolean>
   canWrite: boolean
   onSave: (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => Promise<void>
   adminToken: string
   onTokenChange: (token: string) => void
+  session?: { username: string; role: string } | null
+  onLogin?: (username: string, password: string) => Promise<void>
+  onLogout?: () => void
 }) {
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState("")
@@ -162,24 +165,20 @@ export function Sites({ sites, connected, canWrite, onSave, adminToken, onTokenC
         </div>
       )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <label className="text-xs text-muted-foreground" htmlFor="site-admin-token">
-          Admin token
-        </label>
-        <input
-          id="site-admin-token"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          value={adminToken}
-          onChange={(event) => onTokenChange(event.target.value)}
-          placeholder="web.admin_token"
-          className="h-7 w-48 rounded-md border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        />
-        <span className="text-xs text-muted-foreground">
-          {adminToken
-            ? "Site edits require a valid token over HTTPS or loopback."
-            : "Set web.admin_token on the server, then paste it here to enable site edits."}
-        </span>
+        {session ? (
+          <>
+            <span className="text-xs text-muted-foreground">
+              Signed in as <span className="font-medium text-foreground">{session.username}</span>
+            </span>
+            {onLogout && (
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onLogout}>
+                Sign out
+              </Button>
+            )}
+          </>
+        ) : (
+          <LoginForm onLogin={onLogin} adminToken={adminToken} onTokenChange={onTokenChange} />
+        )}
       </div>
       {canWrite && (
         <div className="mt-3 space-y-3">
@@ -254,5 +253,80 @@ export function Sites({ sites, connected, canWrite, onSave, adminToken, onTokenC
       )}
       {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
     </section>
+  )
+}
+
+function LoginForm({ onLogin, adminToken, onTokenChange }: {
+  onLogin?: (username: string, password: string) => Promise<void>
+  adminToken: string
+  onTokenChange: (token: string) => void
+}) {
+  const [username, setUsername] = useState("")
+  const [password, setPassword] = useState("")
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault()
+    if (!onLogin || !username || !password) return
+    setBusy(true)
+    setError("")
+    try {
+      await onLogin(username, password)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Login failed")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (onLogin) {
+    return (
+      <form onSubmit={submit} className="flex flex-wrap items-center gap-2">
+        <input
+          type="text"
+          autoComplete="username"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder="Username"
+          className="h-7 w-32 rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        />
+        <input
+          type="password"
+          autoComplete="current-password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder="Password"
+          className="h-7 w-32 rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        />
+        <Button type="submit" variant="outline" size="sm" disabled={busy} className="h-7 px-3 text-xs">
+          {busy ? "Signing in…" : "Sign in"}
+        </Button>
+        {error && <span className="text-xs text-destructive">{error}</span>}
+      </form>
+    )
+  }
+
+  return (
+    <>
+      <label className="text-xs text-muted-foreground" htmlFor="site-admin-token">
+        Admin token
+      </label>
+      <input
+        id="site-admin-token"
+        type="password"
+        autoComplete="off"
+        spellCheck={false}
+        value={adminToken}
+        onChange={(event) => onTokenChange(event.target.value)}
+        placeholder="web.admin_token"
+        className="h-7 w-48 rounded-md border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+      <span className="text-xs text-muted-foreground">
+        {adminToken
+          ? "Site edits require a valid token over HTTPS or loopback."
+          : "Set web.admin_token on the server, then paste it here to enable site edits."}
+      </span>
+    </>
   )
 }

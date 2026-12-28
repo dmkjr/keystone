@@ -18,6 +18,7 @@ import logging
 import math
 import re
 import sqlite3
+import secrets
 import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
@@ -35,7 +36,7 @@ from keystone_perception.pipeline import PerceptionService
 from keystone_perception.server import MEDIA_TIMEOUT_S
 
 from .animal_reid import AnimalShadow
-from .auth import AuthRateLimiter, normalize_ip
+from .auth import AuthRateLimiter, hash_password_sync, normalize_ip, verify_credential_sync
 from .brand import APP_NAME
 from .config import (
     ADDRESS_FIELDS,
@@ -512,6 +513,82 @@ def create_status_app(
     sites_write_lock = asyncio.Lock()
     sites_token_limiter = AuthRateLimiter()
 
+    # Dashboard user sessions: token -> (username, expires_monotonic).
+    # In-memory only; a restart logs everyone out. 12h TTL, refreshed on use.
+    SESSION_TTL_S = 12 * 3600.0
+    user_sessions: dict[str, tuple[str, float]] = {}
+
+    def _session_prune() -> None:
+        now = time.monotonic()
+        for tok in [t for t, (_, exp) in user_sessions.items() if exp <= now]:
+            user_sessions.pop(tok, None)
+
+    def _verify_session(token: str, users: list) -> bool:
+        """Check an x-session token against the live session store."""
+        _session_prune()
+        entry = user_sessions.get(token)
+        if not entry:
+            return False
+        username, expires = entry
+        if expires <= time.monotonic():
+            user_sessions.pop(token, None)
+            return False
+        # Refresh TTL on use.
+        user_sessions[token] = (username, time.monotonic() + SESSION_TTL_S)
+        return any(u.username == username for u in users)
+
+    async def api_login(request: web.Request) -> web.Response:
+        """POST /api/login {username, password} -> {token, username, role}.
+
+        Rate-limited per IP. Only works when config.web.users is non-empty.
+        """
+        users = (config.web.users if config else []) or []
+        if not users:
+            return web.json_response({"error": "user login not configured"}, status=404)
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            return web.json_response(
+                {"error": "too many attempts"},
+                status=429,
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        if not username or not password:
+            sites_token_limiter.record_failure(request.remote)
+            return web.json_response({"error": "username and password required"}, status=400)
+        user = next((u for u in users if u.username == username), None)
+        ok = False
+        if user and user.password_hash:
+            ok = await asyncio.to_thread(
+                verify_credential_sync,
+                username,
+                password,
+                stored_cred=user.password_hash,
+                adopted=True,
+                config_username="",
+                config_password="",
+            )
+        if not ok:
+            sites_token_limiter.record_failure(request.remote)
+            return web.json_response({"error": "invalid credentials"}, status=401)
+        sites_token_limiter.record_success(request.remote)
+        token = secrets.token_urlsafe(32)
+        user_sessions[token] = (username, time.monotonic() + SESSION_TTL_S)
+        LOG.info("dashboard login: %s from %s", username, request.remote)
+        return web.json_response({"token": token, "username": username, "role": user.role})
+
+    async def api_logout(request: web.Request) -> web.Response:
+        """POST /api/logout — invalidates the caller's session token."""
+        token = str(request.headers.get("x-session") or "").strip()
+        if token:
+            user_sessions.pop(token, None)
+        return web.json_response({"ok": True})
+
     async def _sites_token_ok(request: web.Request) -> bool:
         """Rate-limited auth check: user session or legacy admin token.
 
@@ -700,6 +777,8 @@ def create_status_app(
     if animal_shadow is not None:
         _animal_routes(app, animal_shadow)
     app.router.add_get("/", index)
+    app.router.add_post("/api/login", api_login)
+    app.router.add_post("/api/logout", api_logout)
     app.router.add_get("/api/sites", api_sites)
     app.router.add_put("/api/sites", api_sites_write)
     app.router.add_get("/api/status", api_status)

@@ -2,6 +2,14 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.27
+
+### Changelog
+
+- Faces: Keystone now names a person by itself when it is at least 80% sure. The percentage can be set from 50% to 99%, or turned off, on the People page. This is on after upgrading and applies to new events only.
+- Faces: Keystone learns new looks from very sure matches (95% or more, at most one an hour per person). Each learned photo is listed and can be kept or undone.
+- Training API: new actions to change automatic naming, keep or undo learned photos, and report a wrong name by event. Older clients keep working.
+
 ## 0.1.26
 
 ### Changelog

@@ -20,6 +20,8 @@ OTHER_NAME = "Something else"
 MAX_CLASSES = 12
 MAX_MODELS = 24
 MAX_LABELS = 5000
+# Acting on a face match without asking: whether to, how sure it must be, and whether to learn from it.
+AUTO_DEFAULTS: dict[str, Any] = {"on": True, "sure": 0.8, "learn": True}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples(
@@ -51,8 +53,20 @@ CREATE INDEX IF NOT EXISTS guesses_sample ON guesses(sample);
 CREATE TABLE IF NOT EXISTS matches(
  id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL,
  name TEXT NOT NULL, similarity REAL NOT NULL, margin REAL NOT NULL, frames INTEGER NOT NULL,
- captured INTEGER NOT NULL, created INTEGER NOT NULL, UNIQUE(site, event, name));
+ captured INTEGER NOT NULL, created INTEGER NOT NULL, sure REAL NOT NULL DEFAULT 0,
+ encoder TEXT NOT NULL DEFAULT '', vector BLOB, UNIQUE(site, event, name));
+CREATE TABLE IF NOT EXISTS options(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS learned(
+ file TEXT PRIMARY KEY, person TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL,
+ captured INTEGER NOT NULL, created INTEGER NOT NULL, sure REAL NOT NULL, score REAL NOT NULL,
+ encoder TEXT NOT NULL, vector BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS corrections(
+ person TEXT NOT NULL, event TEXT NOT NULL, created INTEGER NOT NULL, score REAL NOT NULL,
+ encoder TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(person, event));
 """
+_ADDED_COLUMNS = {
+    "matches": {"sure": "REAL NOT NULL DEFAULT 0", "encoder": "TEXT NOT NULL DEFAULT ''", "vector": "BLOB"},
+}
 
 
 def clean_name(value: Any) -> str:
@@ -91,6 +105,10 @@ class TrainingStore:
                 db.execute("PRAGMA foreign_keys=ON")
                 if not self._ready:
                     db.executescript(SCHEMA)
+                    for table, columns in _ADDED_COLUMNS.items():
+                        present = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+                        for column in columns.keys() - present:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {columns[column]}")
                     self._ready = True
                 with db:
                     yield db
@@ -152,8 +170,9 @@ class TrainingStore:
         now = int(time.time())
         with self.transaction() as db:
             db.executemany(
-                "INSERT OR REPLACE INTO matches(site,camera,event,name,similarity,margin,frames,captured,created) "
-                "SELECT :site,:camera,:event,:name,:similarity,:margin,:frames,:captured,:now WHERE NOT EXISTS("
+                "INSERT OR REPLACE INTO matches(site,camera,event,name,similarity,margin,frames,captured,created,"
+                "sure,encoder,vector) SELECT :site,:camera,:event,:name,:similarity,:margin,:frames,:captured,:now,"
+                ":sure,:encoder,:vector WHERE NOT EXISTS("
                 "SELECT 1 FROM matches WHERE site=:site AND event=:event AND name=:name AND similarity>=:similarity)",
                 [m | {"site": site, "camera": camera, "event": event, "now": now} for m in matches],
             )
@@ -161,7 +180,7 @@ class TrainingStore:
     def matches(self, after: int, limit: int) -> list[dict[str, Any]]:
         with self.transaction() as db:
             return [dict(r) for r in db.execute(
-                "SELECT id,camera,event,name,similarity,margin,frames,captured FROM matches "
+                "SELECT id,camera,event,name,similarity,margin,frames,captured,sure FROM matches "
                 "WHERE site='' AND id>? ORDER BY id LIMIT ?", (after, limit),
             )]
 
@@ -174,10 +193,83 @@ class TrainingStore:
     def rename_matches(self, old: str, new: str) -> None:
         with self.transaction() as db:
             db.execute("UPDATE OR REPLACE matches SET name=? WHERE name=?", (new, old))
+            db.execute("UPDATE learned SET person=? WHERE person=?", (new, old))
+            db.execute("UPDATE OR REPLACE corrections SET person=? WHERE person=?", (new, old))
 
     def delete_matches(self, name: str) -> None:
         with self.transaction() as db:
             db.execute("DELETE FROM matches WHERE name=?", (name,))
+            db.execute("DELETE FROM learned WHERE person=?", (name,))
+            db.execute("DELETE FROM corrections WHERE person=?", (name,))
+
+    # -- acting on matches alone -----------------------------------------------------
+
+    def auto(self) -> dict[str, Any]:
+        with self.transaction() as db:
+            row = db.execute("SELECT value FROM options WHERE name='auto'").fetchone()
+        return AUTO_DEFAULTS | (json.loads(row["value"]) if row else {})
+
+    def set_auto(self, changes: dict[str, Any]) -> None:
+        wanted = {k: changes[k] for k in AUTO_DEFAULTS if k in changes}
+        if not wanted or any(type(wanted[k]) is not bool for k in ("on", "learn") if k in wanted):
+            raise ValueError("Choose on or off")
+        if "sure" in wanted:
+            sure = wanted["sure"]
+            if type(sure) not in (int, float) or not 0.5 <= sure <= 0.99:
+                raise ValueError("Choose between 50% and 99%")
+            wanted["sure"] = float(sure)
+        value = json.dumps(self.auto() | wanted)
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO options VALUES('auto',?)", (value,))
+
+    def add_learned(self, row: dict[str, Any]) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO learned VALUES(:file,:person,:camera,:event,:captured,:now,:sure,:score,:encoder,:vector)",
+                row | {"now": int(time.time()), "vector": pack(row["vector"])},
+            )
+
+    def learned(self, *, person: str = "", event: str = "", files: Sequence[str] = ()) -> list[sqlite3.Row]:
+        """Photos Keystone added by itself, newest first."""
+        marks = ",".join("?" * len(files))
+        with self.transaction() as db:
+            return db.execute(
+                "SELECT * FROM learned WHERE (?='' OR person=?) AND (?='' OR event=?) "
+                + (f"AND file IN ({marks}) " if files else "") + "ORDER BY created DESC, rowid DESC",
+                (person, person, event, event, *files),
+            ).fetchall()
+
+    def learned_count(self) -> int:
+        with self.transaction() as db:
+            return db.execute("SELECT COUNT(*) FROM learned").fetchone()[0]
+
+    def forget_learned(self, files: Sequence[str]) -> None:
+        with self.transaction() as db:
+            db.executemany("DELETE FROM learned WHERE file=?", [(f,) for f in files])
+
+    def take_match(self, event: str, name: str) -> sqlite3.Row | None:
+        """Remove a wrong match from this console and return it."""
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM matches WHERE site='' AND event=? AND name=?", (event, name)
+            ).fetchone()
+            if row is not None:
+                db.execute("DELETE FROM matches WHERE id=?", (row["id"],))
+            return row
+
+    def correct(self, person: str, event: str, score: float, encoder: str, vector: bytes) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO corrections VALUES(?,?,?,?,?,?)",
+                (person, event, int(time.time()), score, encoder, vector),
+            )
+
+    def corrections(self, encoder: str) -> list[tuple[str, np.ndarray, float]]:
+        with self.transaction() as db:
+            return [
+                (r["person"], unpack(r["vector"]), r["score"])
+                for r in db.execute("SELECT * FROM corrections WHERE encoder=?", (encoder,))
+            ]
 
     # -- models --------------------------------------------------------------------
 

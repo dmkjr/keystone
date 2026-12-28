@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 from keystone.config import Config
-from keystone.face import FaceMatch
+from keystone.face import FaceDetection, FaceMatch
 from keystone.training import MIN_PHOTOS, Observation, Trainer
 from keystone.training_model import THRESHOLDS, Classifier, fit, held_out, report
 from keystone.training_store import TrainingStore
@@ -286,6 +286,9 @@ class FakeGallery:
 
     maybe_refresh = sync
 
+    def set_corrections(self, _corrections):
+        pass
+
     def score(self, _vector):
         return []
 
@@ -369,7 +372,8 @@ def test_people_changes_stay_inside_the_gallery(people, tmp_path):
 
 
 def match(name, similarity, frame_ts=1000):
-    return FaceMatch(name, similarity, 0.2, None, frame_ts=frame_ts)
+    found = FaceDetection((0.0, 0.0, 9.0, 9.0), 0.9, np.zeros((5, 2)), (9, 9), np.ones(512))
+    return FaceMatch(name, similarity, 0.2, found, frame_ts=frame_ts)
 
 
 async def test_recognized_people_are_shared_once_and_improve(people, config):

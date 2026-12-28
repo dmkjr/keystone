@@ -56,6 +56,7 @@ it.each<TrainingRoute>([
   { page: "new" },
   { page: "people", known: false },
   { page: "people", known: true },
+  { page: "people", known: false, learned: true },
   { page: "people", known: true, person: "Zoë O'Neil / 50%" },
   { page: "model", id: "abc" },
   { page: "model", id: "abc", view: "mistakes" },

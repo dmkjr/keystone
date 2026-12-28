@@ -35,11 +35,15 @@ export type Model = {
   waiting: number
   lastLabelled: number | null
 }
-export type Person = { name: string; photos: number; unusable: number }
+export type Person = { name: string; photos: number; unusable: number; learned: number }
+/** Acting on a sure face match without asking. */
+export type AutoNaming = { on: boolean; sure: number; learn: boolean }
 export type Overview = {
   models: Model[]
   photos: number
   faces: number
+  auto: AutoNaming
+  learned: number
   people: { ready: boolean; people: Person[]; alike: { a: string; b: string; score: number }[] }
   encoder: string
   sites: string[]
@@ -56,10 +60,13 @@ export type Photo = {
   captured: number
   photo: string
   class?: string | null
-  guess: { class: string; score: number; familiar: boolean } | { name: string; score: number; sure: boolean } | null
+  guess: { class: string; score: number; familiar: boolean } | { name: string; score: number; chance?: number; sure: boolean } | null
+  /** Set on photos Keystone added by itself. */
+  name?: string
+  sure?: number
 }
 export type PhotoPage = { total: number; photos: Photo[] }
-export type PersonPhoto = { file: string; photo: string; status: string }
+export type PersonPhoto = { file: string; photo: string; status: string; learned?: boolean }
 
 export function trainingRequest<T>(token: string, path = "", body?: Record<string, unknown> | File): Promise<T> {
   return adminRequest<T>(token, `api/training${path}`, body)
@@ -136,7 +143,7 @@ export function rangeOf(ids: string[], from: string | null, to: string): string[
 export type TrainingRoute =
   | { page: "home" }
   | { page: "new" }
-  | { page: "people"; known: boolean; person?: string }
+  | { page: "people"; known: boolean; learned?: boolean; person?: string }
   | { page: "model"; id: string; view?: string }
 
 function decode(part: string) {
@@ -152,6 +159,7 @@ export function parseRoute(hash: string): TrainingRoute | null {
   if (root !== "training") return null
   if (!part) return { page: "home" }
   if (part === "new") return { page: "new" }
+  if (part === "people" && rest[0] === "learned") return { page: "people", known: false, learned: true }
   if (part === "people") return { page: "people", known: rest[0] === "known", person: (rest[0] === "known" && rest[1]) || undefined }
   return { page: "model", id: part, view: rest[0] || undefined }
 }
@@ -159,7 +167,7 @@ export function parseRoute(hash: string): TrainingRoute | null {
 export function routeHref(route: TrainingRoute): string {
   const parts = route.page === "home" ? []
     : route.page === "new" ? ["new"]
-      : route.page === "people" ? ["people", ...(route.known ? ["known", route.person] : [])]
+      : route.page === "people" ? ["people", ...(route.learned ? ["learned"] : route.known ? ["known", route.person] : [])]
         : [route.id, route.view]
   return ["#training", ...parts.filter((part) => part != null).map((part) => encodeURIComponent(part))].join("/")
 }

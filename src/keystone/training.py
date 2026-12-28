@@ -23,13 +23,16 @@ from .embedder import Embedder
 from .face import (
     CAMERA_REFERENCE,
     IMAGE_SUFFIXES,
+    LEARNED_REFERENCE,
+    SURE_MARGIN,
     DetectedFace,
     FaceMatch,
     FaceRecognizer,
     accepted_margin,
+    is_learned,
 )
 from .training_model import MIN_MOMENTS, Classifier, fit, held_out, report, unit
-from .training_store import KINDS, TrainingStore, clean_name, moment, unpack
+from .training_store import KINDS, TrainingStore, clean_name, moment, pack, unpack
 
 LOG = logging.getLogger(__name__)
 
@@ -45,6 +48,12 @@ _DUPLICATE_SECONDS = 3600
 _SAME_FACE = 0.5
 # Two people this alike are probably one person entered twice.
 _SAME_PERSON = 0.45
+# Learning asks for more than naming: a wrong photo makes the next mistake more likely.
+_LEARN_SURE = 0.95
+_LEARN_FRAMES = 2
+_LEARN_SECONDS = 3600
+_MAX_LEARNED = 20
+_KNOWN_LOOK = 0.85  # A photo this close to one already saved teaches nothing new
 
 Region = tuple[float, float, float, float]
 
@@ -138,7 +147,8 @@ def _by_person(matches: Sequence[FaceMatch]) -> list[dict[str, Any]]:
         best = max(seen, key=lambda m: m.similarity)
         found.append({
             "name": name, "similarity": round(best.similarity, 4), "margin": round(best.margin, 4), "frames": len(seen),
-            "captured": best.frame_ts or int(time.time() * 1000),
+            "captured": best.frame_ts or int(time.time() * 1000), "sure": round(best.sure, 4),
+            "vector": best.detection.embedding,
         })
     return found
 
@@ -187,6 +197,12 @@ class Trainer:
             ))
         self._classes = self.store.class_names()
         self._active = active
+        self._load_corrections()
+
+    def _load_corrections(self) -> None:
+        if self.faces is not None:
+            gallery = self.faces.gallery
+            gallery.set_corrections(self.store.corrections(gallery.analyzer.model_id))
 
     # -- events --------------------------------------------------------------------
 
@@ -275,8 +291,17 @@ class Trainer:
         self, site: str, camera: str, event: str, items: list[Observation], guesses: dict[int, dict],
         faces: list[DetectedFace], matches: list[dict],
     ) -> None:
+        auto = self.store.auto()
         if matches:
-            self.store.add_matches(site, camera, event, matches)
+            encoder = self.faces.gallery.analyzer.model_id
+            self.store.add_matches(
+                site, camera, event, [m | {"encoder": encoder, "vector": pack(m["vector"])} for m in matches]
+            )
+        if auto["on"]:
+            if auto["learn"] and not site:
+                self._learn(camera, event, faces, auto["sure"])
+            # Nobody needs to name a face Keystone is sure about.
+            faces = [f for f in faces if f.match is None or f.match.sure < auto["sure"]]
         by_frame: dict[int, list[Observation]] = {}
         for item in items:
             if not self._is_repeat(site, camera, item.kind, np.asarray(item.vector, dtype=np.float32)):
@@ -295,6 +320,66 @@ class Trainer:
         rows.extend(self._face_rows(site, camera, event, faces))
         if rows:
             self.store.add_samples(rows)
+
+    def _learn(self, camera: str, event: str, faces: list[DetectedFace], sure: float) -> None:
+        """Add a new look of someone Keystone is very sure about to their photos.
+
+        Only photos a person confirmed decide this. Photos Keystone added earlier have no say, so one mistake
+        can't lead to the next, and they never outnumber the confirmed ones.
+        """
+        if self.faces is None or not self.faces.ready:
+            return
+        gallery = self.faces.gallery
+        seen: dict[str, list[DetectedFace]] = {}
+        for face in faces:
+            if face.match is not None:
+                seen.setdefault(face.match.name, []).append(face)
+        for name, looks in seen.items():
+            frames = {f.frame_ts for f in looks}
+            # One frame can be a fluke, and one person can't be twice in the same frame.
+            if len(looks) < _LEARN_FRAMES or len(frames) < len(looks):
+                continue
+            face = max(looks, key=lambda f: f.quality_score)
+            if face.detection.face_px < self.config.faces.min_reference_face_px:
+                continue
+            held = self.store.learned(person=name)
+            if held and time.time() - held[0]["created"] < _LEARN_SECONDS:
+                continue
+            scores = gallery.score(face.embedding, confirmed=True)
+            margin = accepted_margin(scores, min_similarity=self.config.faces.min_similarity, min_margin=SURE_MARGIN)
+            if margin is None or scores[0].name != name:
+                continue
+            chance = gallery.sure(name, scores[0].score, margin)
+            closest = float((gallery.people[name].templates @ face.embedding).max())
+            if chance < max(_LEARN_SURE, sure) or closest > _KNOWN_LOOK:
+                continue
+            key = uuid4().hex
+            photo = face.crop_jpeg(padding=2.0, max_side=_FACE_SIDE)
+            if not self._write_references(name, {key: photo}, LEARNED_REFERENCE)[0]:
+                continue
+            self.store.add_learned(dict(
+                file=f"{LEARNED_REFERENCE}{key}.jpg", person=name, camera=camera, event=event,
+                captured=face.frame_ts or int(time.time() * 1000), sure=chance, score=scores[0].score,
+                encoder=gallery.analyzer.model_id, vector=face.embedding,
+            ))
+            LOG.info("Learned a new photo of a known person")
+            limit = min(_MAX_LEARNED, len(gallery.confirmed[name].templates))
+            self._drop_learned(self.store.learned(person=name)[limit:])
+
+    def _drop_learned(self, rows: Sequence[Any]) -> list[bytes]:
+        """Delete learned photos and return them. One already gone comes back empty."""
+        if not rows:
+            return []
+        gallery = self._gallery()
+        photos = []
+        with gallery.lock:
+            for row in rows:
+                path = gallery.gallery_dir / row["person"] / row["file"]
+                photos.append(path.read_bytes() if path.is_file() else b"")
+                path.unlink(missing_ok=True)
+            gallery.sync()
+        self.store.forget_learned([r["file"] for r in rows])
+        return photos
 
     def _face_rows(self, site: str, camera: str, event: str, faces: list[DetectedFace]) -> list[dict[str, Any]]:
         if self.faces is None:
@@ -477,8 +562,9 @@ class Trainer:
         gallery.maybe_refresh()
         listed: dict[str, dict[str, Any]] = {}
         for entry in list(gallery.entries.values()):
-            person = listed.setdefault(entry.person, {"name": entry.person, "photos": 0, "unusable": 0})
+            person = listed.setdefault(entry.person, {"name": entry.person, "photos": 0, "unusable": 0, "learned": 0})
             person["photos" if entry.status == "ok" else "unusable"] += 1
+            person["learned"] += is_learned(entry.path)
         known = sorted(gallery.people.values(), key=lambda p: p.name)
         alike = [
             {"a": a.name, "b": b.name, "score": round(float(a.centroid @ b.centroid), 3)}
@@ -504,7 +590,8 @@ class Trainer:
             except OSError:
                 photo = b""
             found.append({
-                "file": path.name, "photo": photo, "status": entries.get(f"{folder.name}/{path.name}", "pending"),
+                "file": path.name, "photo": photo, "learned": is_learned(path.name),
+                "status": entries.get(f"{folder.name}/{path.name}", "pending"),
             })
         return found
 
@@ -524,9 +611,10 @@ class Trainer:
             guess = None
             if gallery is not None and r["encoder"] == gallery.analyzer.model_id:
                 scores = gallery.score(unpack(detail["vector"]))
-                if scores:
+                if scores and not scores[0].refused:
                     guess = {
                         "name": scores[0].name, "score": round(scores[0].score, 4),
+                        "chance": round(gallery.confidence.sure(scores[0].score), 4),
                         "sure": accepted_margin(
                             scores, min_similarity=cfg.min_similarity, min_margin=cfg.min_margin,
                         ) is not None,
@@ -572,6 +660,71 @@ class Trainer:
         self.store.dismiss(refused, kind="face")
         return {"added": len(kept), "refused": len(refused)}
 
+    def learned_page(self, offset: int) -> dict[str, Any]:
+        """What Keystone added by itself, newest first."""
+        root = self._gallery().gallery_dir
+        rows, gone = [], []
+        for r in self.store.learned():
+            (rows if (root / r["person"] / r["file"]).is_file() else gone).append(r)
+        if gone:  # Someone deleted these on the server.
+            self.store.forget_learned([r["file"] for r in gone])
+        return {
+            "total": len(rows),
+            "photos": [
+                {
+                    "id": r["file"], "name": r["person"], "camera": r["camera"], "captured": r["captured"],
+                    "sure": r["sure"], "photo": (root / r["person"] / r["file"]).read_bytes(),
+                }
+                for r in rows[offset:offset + PAGE]
+            ],
+        }
+
+    def keep_learned(self, files: Sequence[str]) -> None:
+        """A person agrees with these photos, so they count as confirmed from now on."""
+        gallery = self._gallery()
+        with gallery.lock:
+            for row in self.store.learned(files=files):
+                path = gallery.gallery_dir / row["person"] / row["file"]
+                if path.is_file():
+                    path.rename(path.with_name(CAMERA_REFERENCE + row["file"].removeprefix(LEARNED_REFERENCE)))
+            gallery.sync()
+        self.store.forget_learned(files)
+
+    def undo_learned(self, files: Sequence[str]) -> dict[str, Any]:
+        """These photos show someone else: take them back, and offer the faces for naming again.
+
+        Returns whose name was taken back from which event, for apps that passed the name on.
+        """
+        wrong = {(row["person"], row["event"]) for row in self.store.learned(files=files)}
+        self._not_them(wrong)
+        return {"undone": [{"name": name, "event": event} for name, event in sorted(wrong)]}
+
+    def not_person(self, name: Any, event: Any) -> None:
+        """Someone else was in this event."""
+        if not isinstance(event, str) or not event:
+            raise ValueError("Choose an event")
+        self._not_them({(self._person_dir(name).name, event)})
+
+    def _not_them(self, wrong: set[tuple[str, str]]) -> None:
+        """Take back what these (person, event) pairs named and taught, and remember the faces."""
+        learned = []
+        for name, event in wrong:
+            match = self.store.take_match(event, name)
+            if match is not None and match["vector"]:
+                self.store.correct(name, event, match["similarity"], match["encoder"], match["vector"])
+            learned += self.store.learned(person=name, event=event)
+        again = []
+        for row, photo in zip(learned, self._drop_learned(learned), strict=True):
+            self.store.correct(row["person"], row["event"], row["score"], row["encoder"], row["vector"])
+            if photo:
+                again.append(dict(
+                    site="", camera=row["camera"], event=row["event"], tracker=-1, kind="face",
+                    captured=row["captured"], encoder=row["encoder"], vector=unpack(row["vector"]), photo=photo,
+                ))
+        if again:
+            self.store.add_samples(again)
+        self._load_corrections()
+
     def upload_face(self, name: Any, raw: bytes) -> str:
         """Add one photo of a person. Returns its file name, which deletes it again."""
         photo = _read_upload(raw, 1600)
@@ -601,6 +754,7 @@ class Trainer:
                 old.rmdir()
             gallery.sync()
         self.store.rename_matches(old.name, new.name)
+        self._load_corrections()
 
     def delete_person_photo(self, name: Any, file: Any) -> None:
         gallery = self._gallery()
@@ -613,6 +767,7 @@ class Trainer:
             if not any(folder.iterdir()):
                 folder.rmdir()
             gallery.sync()
+        self.store.forget_learned([path.name])
 
     def delete_person(self, name: Any) -> None:
         gallery = self._gallery()
@@ -628,3 +783,4 @@ class Trainer:
             folder.rmdir()
             gallery.sync()
         self.store.delete_matches(folder.name)
+        self._load_corrections()

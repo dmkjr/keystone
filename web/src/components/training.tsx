@@ -224,7 +224,7 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
           </div>
         )}
         {model ? <TrainingModel key={model.id} model={model} ctx={ctx} view={route.page === "model" ? route.view : undefined} />
-          : route.page === "people" ? <TrainingPeople ctx={ctx} known={route.known} person={route.person} />
+          : route.page === "people" ? <TrainingPeople ctx={ctx} known={route.known} learned={route.learned} person={route.person} />
             : route.page === "new" ? <NewModel ctx={ctx} />
               : (
                 <div className="max-w-prose space-y-4">

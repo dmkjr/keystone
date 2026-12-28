@@ -167,7 +167,7 @@ export function PhotoGrid({ queue, caption, cameraName, empty, narrow }: {
 }
 
 /** Stays at the bottom of the screen while photos are selected. */
-export function SelectionBar({ queue, children }: { queue: PhotoQueue; children: ReactNode }) {
+export function SelectionBar({ queue, children, similar = true }: { queue: PhotoQueue; children: ReactNode; similar?: boolean }) {
   const count = queue.selected.size
   if (!count) return null
   return (
@@ -175,7 +175,7 @@ export function SelectionBar({ queue, children }: { queue: PhotoQueue; children:
       <span className="px-1 text-sm font-medium tabular" aria-live="polite">{count} selected</span>
       {children}
       <span className="ml-auto flex gap-1">
-        <Button size="sm" variant="ghost" onClick={queue.findSimilar}>Find similar</Button>
+        {similar && <Button size="sm" variant="ghost" onClick={queue.findSimilar}>Find similar</Button>}
         <Button size="sm" variant="ghost" onClick={queue.clear}>Clear</Button>
       </span>
     </div>

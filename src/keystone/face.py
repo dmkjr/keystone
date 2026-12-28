@@ -44,6 +44,7 @@ from PIL import Image, ImageOps
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, FacesConfig
+from .face_confidence import Confidence, fit
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ FACE_EMBED_DIM = 512
 ALIGNED_FACE_SIZE = 112
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 CAMERA_REFERENCE = "camera-"  # File name prefix of a gallery photo saved from a camera event
+LEARNED_REFERENCE = f"{CAMERA_REFERENCE}learned-"  # One Keystone added by itself
+MIN_CONFIRMED = 3  # Photos a person must have confirmed before Keystone acts on a match alone
+SURE_MARGIN = 0.15  # Lead over the next person before Keystone acts on a match alone
+_SAME_FACE = 0.5
 CACHE_VERSION = 2  # v2: native-resolution face sharpness (re-evaluates previously rejected small refs)
 
 # Canonical ArcFace 5-point template for 112x112 crops (left eye, right eye, nose, mouth L/R).
@@ -242,6 +247,7 @@ class FaceMatch:
     centroid: float = 0.0
     runner_up: str = ""
     frame_ts: int | None = None
+    sure: float = 0.0  # How likely the name is right, or 0 when Keystone should not act on it alone
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -252,8 +258,19 @@ class FaceMatch:
             "centroid": round(self.centroid, 4),
             "runnerUp": self.runner_up,
             "frameTs": self.frame_ts,
+            "sure": round(self.sure, 4),
             "face": self.detection.to_dict(),
         }
+
+
+def is_learned(path: str) -> bool:
+    """Whether Keystone added this reference photo by itself."""
+    return path.rsplit("/", 1)[-1].startswith(LEARNED_REFERENCE)
+
+
+def _centroid(templates: np.ndarray) -> np.ndarray:
+    mean = templates.mean(axis=0)
+    return mean / (float(np.linalg.norm(mean)) or 1.0)
 
 
 @dataclass
@@ -263,6 +280,7 @@ class PersonScore:
     best_template: float
     topk_mean: float
     centroid: float
+    refused: bool = False  # A person said a face like this is not them.
 
 
 @dataclass
@@ -1779,6 +1797,10 @@ class FaceGallery:
         self.cache_path = self.gallery_dir / ".cache" / "embeddings.json"
         self.entries: dict[str, GalleryEntry] = {}
         self.people: dict[str, GalleryPerson] = {}
+        self.confirmed: dict[str, GalleryPerson] = {}  # The same people without photos Keystone added by itself
+        self._confidence: Confidence | None = None  # Worked out when first needed.
+        self._corrections: dict[str, np.ndarray] = {}
+        self._corrected_scores: list[float] = []
         self._signature = ""
         self._last_check = 0.0
         self._lock = threading.RLock()
@@ -1927,19 +1949,59 @@ class FaceGallery:
             LOG.warning("Face gallery refresh failed: %s", exc)
 
     def _rebuild_people(self) -> None:
+        self.people = self._group(self.entries.items())
+        self.confirmed = self._group(
+            (rel, e) for rel, e in self.entries.items() if not is_learned(rel)
+        )
+        self._names_pattern = compile_names_pattern(self.people)
+        self._confidence = None
+
+    @staticmethod
+    def _group(entries: Iterable[tuple[str, GalleryEntry]]) -> dict[str, GalleryPerson]:
         grouped: dict[str, list[tuple[str, np.ndarray]]] = {}
-        for rel, e in self.entries.items():
+        for rel, e in entries:
             if e.status == "ok" and e.embedding is not None:
                 grouped.setdefault(e.person, []).append((rel, e.embedding))
         people: dict[str, GalleryPerson] = {}
         for name, items in grouped.items():
             templates = np.stack([v for _, v in items]).astype(np.float32)
-            centroid = templates.mean(axis=0)
-            norm = float(np.linalg.norm(centroid))
-            centroid = centroid / norm if norm > 0 else centroid
-            people[name] = GalleryPerson(name, templates, centroid, [r for r, _ in items])
-        self.people = people
-        self._names_pattern = compile_names_pattern(people)
+            people[name] = GalleryPerson(name, templates, _centroid(templates), [r for r, _ in items])
+        return people
+
+    @property
+    def confidence(self) -> Confidence:
+        """Fitted on every confirmed photo against the rest of that person's photos and everyone else's."""
+        with self._lock:
+            if self._confidence is not None:
+                return self._confidence
+            people, corrected = self.confirmed, self._corrected_scores
+        # Outside the lock, so live matching never waits for it.
+        same, other = [], list(corrected)
+        for person in people.values():
+            others = [p for p in people.values() if p is not person]
+            for i, photo in enumerate(person.templates):
+                rest = np.delete(person.templates, i, axis=0)
+                if len(rest):
+                    same.append(self._compare(rest, _centroid(rest), photo)[0])
+                if others:
+                    other.append(max(self._compare(p.templates, p.centroid, photo)[0] for p in others))
+        found = fit(same, other)
+        with self._lock:
+            if people is self.confirmed and corrected is self._corrected_scores:
+                self._confidence = found
+        return found
+
+    def set_corrections(self, corrections: Iterable[tuple[str, np.ndarray, float]]) -> None:
+        """Faces a person said are not who Keystone thought: (name, embedding, score)."""
+        vectors: dict[str, list[np.ndarray]] = {}
+        scores = []
+        for name, vector, score in corrections:
+            vectors.setdefault(name, []).append(vector)
+            scores.append(score)
+        with self._lock:
+            self._corrections = {name: np.stack(v) for name, v in vectors.items()}
+            self._corrected_scores = scores
+            self._confidence = None
 
     # -- matching --------------------------------------------------------------------
 
@@ -1947,24 +2009,34 @@ class FaceGallery:
     def names(self) -> list[str]:
         return sorted(self.people)
 
-    def score(self, embedding: np.ndarray) -> list[PersonScore]:
+    def _compare(self, templates: np.ndarray, centroid: np.ndarray, face: np.ndarray) -> tuple[float, ...]:
+        """(score, best, mean of the top k, centroid) similarity of one face to one person."""
+        sims = templates @ face
+        k = min(max(1, int(self.config.top_k)), len(sims))
+        topk = float(np.sort(sims)[-k:].mean())
+        cen = float(centroid @ face)
+        return (topk + cen) / 2.0, float(sims.max()), topk, cen
+
+    def score(self, embedding: np.ndarray, *, confirmed: bool = False) -> list[PersonScore]:
         """Per-person scores sorted best-first.
 
         score = (mean of the top-k template similarities + centroid similarity) / 2 with
         k = min(top_k, templates). Averaging rewards consistent agreement with several
         references rather than one lucky template, which keeps strangers from matching.
+        A face closer to one that was corrected than to the person's own photos is marked ``refused``. It stays
+        in the ranking, so nobody else looks like a clear winner because of it.
+        ``confirmed`` ignores the photos Keystone added by itself.
         """
         e = np.asarray(embedding, dtype=np.float32).reshape(-1)
         out: list[PersonScore] = []
         with self._lock:
-            people = list(self.people.values())
-        k_cfg = max(1, int(self.config.top_k))
+            people = list((self.confirmed if confirmed else self.people).values())
+            corrections = self._corrections
         for p in people:
-            sims = p.templates @ e
-            k = min(k_cfg, len(sims))
-            topk = float(np.sort(sims)[-k:].mean())
-            cen = float(p.centroid @ e)
-            out.append(PersonScore(p.name, (topk + cen) / 2.0, float(sims.max()), topk, cen))
+            found = PersonScore(p.name, *self._compare(p.templates, p.centroid, e))
+            wrong = corrections.get(p.name)
+            found.refused = wrong is not None and float((wrong @ e).max()) > max(_SAME_FACE, found.best_template)
+            out.append(found)
         out.sort(key=lambda s: s.score, reverse=True)
         return out
 
@@ -1973,13 +2045,23 @@ class FaceGallery:
         if det.embedding is None or not det.quality_ok:
             return None
         scores = self.score(det.embedding)
-        return decide_match(
+        found = decide_match(
             scores,
             det,
             min_similarity=self.config.min_similarity,
             min_margin=self.config.min_margin,
             frame_ts=frame_ts,
         )
+        if found is not None:
+            found.sure = self.sure(found.name, found.similarity, found.margin)
+        return found
+
+    def sure(self, name: str, score: float, margin: float) -> float:
+        """How likely a match is right. 0 when the person has too few confirmed photos or someone else is close."""
+        person = self.confirmed.get(name)
+        if person is None or len(person.templates) < MIN_CONFIRMED or margin < SURE_MARGIN:
+            return 0.0
+        return self.confidence.sure(score)
 
     def redact_names(self, text: str, replacement: str = "a person") -> str:
         """Replace any gallery name in ``text`` (used to keep names out of shared context)."""
@@ -2011,7 +2093,7 @@ class FaceGallery:
 
 def accepted_margin(scores: Sequence[PersonScore], *, min_similarity: float, min_margin: float) -> float | None:
     """The lead of the best score over the runner-up, or None when it does not name anyone."""
-    if not scores:
+    if not scores or scores[0].refused:
         return None
     margin = scores[0].score - (scores[1].score if len(scores) > 1 else 0.0)
     return None if scores[0].score < min_similarity or margin < min_margin else margin

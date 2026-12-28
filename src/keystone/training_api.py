@@ -45,7 +45,7 @@ def register_training_routes(
         return store.overview() | {
             "people": trainer.people(), "encoder": trainer.encoder, "sites": sites(), "training": trainer.training,
             "minPhotos": MIN_PHOTOS, "minMoments": MIN_MOMENTS, "maxClasses": MAX_CLASSES,
-            "sampleDays": store.sample_days,
+            "sampleDays": store.sample_days, "auto": store.auto(), "learned": store.learned_count(),
         }
 
     def guarded(handler: Callable[[web.Request], Awaitable[Any]]) -> Callable[[web.Request], Awaitable[web.Response]]:
@@ -71,7 +71,9 @@ def register_training_routes(
         like = [i for i in q.get("like", "").split(",") if i][:20]
         if "person" in q:
             return {"photos": _with_images(await asyncio.to_thread(trainer.person_photos, q["person"]))}
-        if "model" in q:
+        if "learned" in q:
+            page = await asyncio.to_thread(trainer.learned_page, offset)
+        elif "model" in q:
             page = await asyncio.to_thread(
                 trainer.page, q["model"], q.get("view", "new"), q.get("sort", "recent"), like, offset
             )
@@ -84,6 +86,7 @@ def register_training_routes(
         return {
             "matches": await asyncio.to_thread(store.matches, after, _MAX_SELECTION),
             "latest": await asyncio.to_thread(store.last_match),
+            "auto": await asyncio.to_thread(store.auto),
         }
 
     async def change(request: web.Request) -> Any:
@@ -123,6 +126,10 @@ def register_training_routes(
         "version": lambda d: trainer.use_version(d["model"], d["version"]),
         "nameFaces": lambda d: trainer.name_faces(d["name"], _ids(d["ids"])),
         "dismissFaces": lambda d: store.dismiss(_ids(d["ids"]), kind="face"),
+        "auto": store.set_auto,
+        "keepLearned": lambda d: trainer.keep_learned(_ids(d["ids"])),
+        "undoLearned": lambda d: trainer.undo_learned(_ids(d["ids"])),
+        "notPerson": lambda d: trainer.not_person(d["person"], d["event"]),
         "mergePeople": lambda d: confirmed(d, lambda: trainer.merge_people(d["person"], d["name"])),
         "deletePersonPhoto": lambda d: trainer.delete_person_photo(d["person"], d["file"]),
         "deletePerson": lambda d: confirmed(d, lambda: trainer.delete_person(d["person"])),

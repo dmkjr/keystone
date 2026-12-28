@@ -6,6 +6,7 @@ import type { TrainingContext } from "@/components/training"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 import { byGuess, faceGuess, openRoute, percent, routeHref, trainingRequest, type PersonPhoto, type Photo } from "@/lib/training"
 
 const GOOD_PHOTOS = 5
@@ -47,6 +48,95 @@ function Lookalikes({ ctx }: { ctx: TrainingContext }) {
           </div>
         )
       })}
+    </div>
+  )
+}
+
+function AutomaticNaming({ ctx }: { ctx: TrainingContext }) {
+  const { auto } = ctx.overview
+  const [draft, setDraft] = useState<number | null>(null)
+  const sure = Math.round((draft ?? auto.sure) * 100)
+  const { act } = ctx
+  const save = (change: Partial<typeof auto>) => act({ action: "auto", ...change })
+  // Save once the slider rests, so it can be dragged or stepped without waiting for each value.
+  useEffect(() => {
+    if (draft === null) return
+    const rest = setTimeout(() => {
+      void act({ action: "auto", sure: draft }).then(() => setDraft((now) => now === draft ? null : now))
+    }, 500)
+    return () => clearTimeout(rest)
+  }, [draft, act])
+  return (
+    <section aria-label="Automatic naming" className="mb-5 rounded-xl border bg-card p-4">
+      <div className="flex items-start gap-4">
+        <div className="min-w-0 flex-1">
+          <label htmlFor="auto-on" className="font-medium">Name people automatically</label>
+          <p className="mt-0.5 max-w-prose text-sm text-muted-foreground">
+            {auto.on
+              ? `Keystone accepts a name when it is at least ${sure}% sure. The rest wait under Faces to name.`
+              : "Every face waits under Faces to name until you name it."}
+          </p>
+        </div>
+        <Switch id="auto-on" checked={auto.on} disabled={ctx.busy} onCheckedChange={(on) => void save({ on })} />
+      </div>
+      {auto.on && (
+        <div className="mt-4 grid gap-4 border-t pt-4 sm:grid-cols-2 sm:gap-8">
+          <div>
+            <label htmlFor="auto-sure" className="text-sm font-medium">How sure Keystone must be</label>
+            <input
+              id="auto-sure" type="range" min={0.5} max={0.99} step={0.01} value={draft ?? auto.sure}
+              aria-valuetext={`${sure} percent sure`}
+              onChange={(event) => setDraft(Number(event.target.value))}
+              className="mt-2 block w-full accent-info"
+            />
+            <div className="flex justify-between text-xs text-muted-foreground">
+              <span>Names more</span><span className="font-mono tabular">{sure}%</span><span>Fewer mistakes</span>
+            </div>
+          </div>
+          <div className="flex items-start gap-4">
+            <div className="min-w-0 flex-1">
+              <label htmlFor="auto-learn" className="text-sm font-medium">Keep learning</label>
+              <p className="mt-0.5 text-sm text-muted-foreground">
+                Adds a new look now and then when Keystone is at least {Math.max(95, sure)}% sure. You can undo any of them.
+              </p>
+            </div>
+            <Switch id="auto-learn" checked={auto.learn} disabled={ctx.busy} onCheckedChange={(learn) => void save({ learn })} />
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function LearnedPhotos({ ctx }: { ctx: TrainingContext }) {
+  const queue = usePhotos(ctx.token, "learned=1", ctx.setError)
+  async function settle(action: "keepLearned" | "undoLearned") {
+    const ids = [...queue.selected]
+    if (await ctx.act({ action, ids })) queue.remove(ids)
+  }
+  return (
+    <div className="mt-3">
+      <p className="mb-3 max-w-prose text-sm text-muted-foreground">
+        Photos Keystone added by itself. If one shows someone else, pick it and choose Wrong person.
+      </p>
+      <PhotoGrid queue={queue} cameraName={ctx.cameraName} caption={(photo) => (
+        <span className="block truncate text-xs font-medium">
+          {photo.name} <span className="font-mono font-normal text-muted-foreground tabular">{percent(photo.sure ?? 0)}</span>
+        </span>
+      )} empty={
+        <Empty className="border bg-card">
+          <EmptyHeader>
+            <EmptyTitle>Nothing learned yet</EmptyTitle>
+            <EmptyDescription>
+              When Keystone sees a new look of someone it knows well, the photo appears here.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      } />
+      <SelectionBar queue={queue} similar={false}>
+        <Button size="sm" variant="destructive" disabled={ctx.busy} onClick={() => void settle("undoLearned")}>Wrong person</Button>
+        <Button size="sm" variant="outline" disabled={ctx.busy} onClick={() => void settle("keepLearned")}>Looks right</Button>
+      </SelectionBar>
     </div>
   )
 }
@@ -139,7 +229,7 @@ function PersonDetail({ name, ctx }: { name: string; ctx: TrainingContext }) {
               </div>
               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
                 <span className={photo.status === "ok" ? "text-muted-foreground" : "text-warning"}>
-                  {photo.status === "ok" ? "In use" : reasons[photo.status] ?? "Unreadable"}
+                  {photo.status === "ok" ? photo.learned ? "Learned" : "In use" : reasons[photo.status] ?? "Unreadable"}
                 </span>
                 <Button size="xs" variant="ghost" disabled={ctx.busy} onClick={async () => {
                   if (!await act({ action: "deletePersonPhoto", person: name, file: photo.file })) return
@@ -155,7 +245,7 @@ function PersonDetail({ name, ctx }: { name: string; ctx: TrainingContext }) {
   )
 }
 
-export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; known: boolean; person?: string }) {
+export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingContext; known: boolean; learned?: boolean; person?: string }) {
   const [name, setName] = useState("")
   const [note, setNote] = useState<string | null>(null)
   const { overview, act } = ctx
@@ -183,7 +273,7 @@ export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; k
     return (
       <span className="block truncate text-xs font-medium">
         {guess.sure ? guess.name : `Maybe ${guess.name}`}{" "}
-        <span className="font-mono font-normal text-muted-foreground tabular">{percent(guess.score)}</span>
+        <span className="font-mono font-normal text-muted-foreground tabular">{percent(guess.chance ?? guess.score)}</span>
       </span>
     )
   }
@@ -208,11 +298,13 @@ export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; k
         Name the faces your cameras saw. New photos work right away, with no training step. Names appear in event descriptions.
       </p>
       <Lookalikes ctx={ctx} />
-      <Tabs label="People" value={known ? "known" : "faces"} href={(id) => routeHref({ page: "people", known: id === "known" })} tabs={[
+      {!person && <AutomaticNaming ctx={ctx} />}
+      <Tabs label="People" value={learned ? "learned" : known ? "known" : "faces"} href={(id) => routeHref({ page: "people", known: id === "known", learned: id === "learned" })} tabs={[
         { id: "faces", label: "Faces to name", count: overview.faces },
         { id: "known", label: "Known people", count: people.length },
+        { id: "learned", label: "Learned", count: overview.learned },
       ]} />
-      {!known ? (
+      {learned ? <LearnedPhotos ctx={ctx} /> : !known ? (
         <>
           <div className="my-3 flex min-h-8 flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <span role="status">{note ?? "Pick faces of one person, then say who it is. Find similar brings the rest forward."}</span>
@@ -268,7 +360,7 @@ export function TrainingPeople({ ctx, known, person }: { ctx: TrainingContext; k
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium">{p.name}</span>
                       <span className="block text-xs text-muted-foreground tabular">
-                        {p.photos} {p.photos === 1 ? "photo" : "photos"} in use{p.unusable > 0 && `, ${p.unusable} unusable`}
+                        {p.photos} {p.photos === 1 ? "photo" : "photos"} in use{p.learned > 0 && `, ${p.learned} learned`}{p.unusable > 0 && `, ${p.unusable} unusable`}
                       </span>
                     </span>
                     {p.photos < GOOD_PHOTOS && (

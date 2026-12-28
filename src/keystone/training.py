@@ -717,8 +717,10 @@ class Trainer:
         for row, photo in zip(learned, self._drop_learned(learned), strict=True):
             self.store.correct(row["person"], row["event"], row["score"], row["encoder"], row["vector"])
             if photo:
+                # One event can teach several people, and samples keep one photo per event and tracker.
+                tracker = -1 - int(row["file"].removeprefix(LEARNED_REFERENCE)[:12], 16)
                 again.append(dict(
-                    site="", camera=row["camera"], event=row["event"], tracker=-1, kind="face",
+                    site="", camera=row["camera"], event=row["event"], tracker=tracker, kind="face",
                     captured=row["captured"], encoder=row["encoder"], vector=unpack(row["vector"]), photo=photo,
                 ))
         if again:

@@ -241,3 +241,14 @@ def test_confidence_follows_the_household_but_stays_cautious():
     fooled = fit([0.7] * 30, [0.1] * 30 + [0.55] * 6)
     assert fooled.sure(0.55) < default.sure(0.55)
     assert default.sure(0.3) < 0.05 and default.sure(1.0) == 0.99
+
+
+async def test_undoing_two_people_from_one_event_offers_both_faces_again(household):
+    trainer, _gallery, root = household
+    await visit(trainer, "evt", 1, 9)
+    await visit(trainer, "evt", 2, 9)
+    first, second = trainer.learned_page(0)["photos"]
+    trainer.undo_learned([first["id"]])
+    trainer.undo_learned([second["id"]])
+    assert learned_files(root) == [] and learned_files(root, "Sam") == []
+    assert len(trainer.store.faces()) == 2

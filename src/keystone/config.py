@@ -589,6 +589,14 @@ class NotifierConfig:
 
 
 @dataclass
+class UserConfig:
+    """A Keystone dashboard user account."""
+    username: str = ""
+    password_hash: str = ""  # bcrypt or argon2 hash
+    role: str = "admin"  # admin | viewer (future: per-site roles)
+
+
+@dataclass
 class WebConfig:
     enabled: bool = True
     bind_host: str = "127.0.0.1"
@@ -598,6 +606,8 @@ class WebConfig:
     # Deliberately NOT controller.api_key: that is the Protect Integration API key,
     # which the browser must send over plain HTTP and which joined sites receive.
     admin_token: str = field(default="", repr=False)
+    # User accounts for dashboard login. Replaces admin_token when non-empty.
+    users: list[UserConfig] = field(default_factory=list)
     # Serve the dashboard over TLS using the device certificate. Site topology
     # writes require a loopback peer or TLS, so a dashboard reached from another
     # host (an RMM server, a tablet) needs this to administer sites at all.

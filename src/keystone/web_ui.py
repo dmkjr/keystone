@@ -513,13 +513,35 @@ def create_status_app(
     sites_token_limiter = AuthRateLimiter()
 
     async def _sites_token_ok(request: web.Request) -> bool:
-        """Rate-limited x-token check shared by GET(full)/PUT /api/sites.
+        """Rate-limited auth check: user session or legacy admin token.
 
-        Only a PRESENT-but-wrong token counts as a failure: a tokenless read is
-        the normal dashboard poll, and behind a shared proxy IP (Home Assistant
-        ingress) recording those would lock out writes for everyone. A non-ASCII
-        token must answer 401, not raise TypeError out of compare_digest.
+        When config.web.users is non-empty, requires a valid x-session header
+        (JWT or session token). Falls back to x-token (admin_token) only when
+        no users are configured. Only a PRESENT-but-wrong credential counts as
+        a failure: a credentialless read is the normal dashboard poll, and
+        behind a shared proxy IP recording those would lock out writes for
+        everyone. A non-ASCII credential must answer 401, not raise TypeError.
         """
+        # User-based auth takes precedence when users are configured.
+        users = (config.web.users if config else []) or []
+        if users:
+            session = str(request.headers.get("x-session") or "").strip()
+            if not session:
+                return False
+            blocked = sites_token_limiter.check_blocked(request.remote)
+            if blocked:
+                raise web.HTTPTooManyRequests(
+                    text="Too many auth attempts",
+                    headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+                )
+            ok = _verify_session(session, users)
+            if ok:
+                sites_token_limiter.record_success(request.remote)
+            else:
+                sites_token_limiter.record_failure(request.remote)
+            return ok
+
+        # Legacy admin_token path (no users configured).
         got = str(request.headers.get("x-token") or "").strip()
         if not got:
             return False

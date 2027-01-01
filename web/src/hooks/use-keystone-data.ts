@@ -284,8 +284,13 @@ export function useKeystoneData(): KeystoneData {
   useEffect(() => {
     if (!pollable) return
     let cancelled = false
+    const secureOrigin =
+      window.location.protocol === "https:" ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1" ||
+      window.location.hostname === "[::1]"
     const headers: Record<string, string> = {}
-    if (adminToken) headers["x-token"] = adminToken
+    if (adminToken && secureOrigin) headers["x-token"] = adminToken
     fetch("api/auth/me", { cache: "no-store", credentials: "same-origin", headers })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)

@@ -109,7 +109,7 @@ export default function App() {
               <Settings
                 key={data.authUser?.username ?? (data.adminToken ? "token" : "anon")}
                 page={settings.page}
-                writable={data.transportAllowed && (Boolean(status.sitesWritable) || data.hasUsers)}
+                writable={data.authStatus !== "ready" || (data.transportAllowed && (Boolean(status.sitesWritable) || data.hasUsers))}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
                 authenticated={data.authenticated}

@@ -754,38 +754,42 @@ def create_status_app(
             raise web.HTTPForbidden(
                 text="Initial web setup requires web.admin_token; otherwise run 'keystone users add' on the server"
             )
-        blocked = sites_token_limiter.check_blocked(request.remote)
-        if blocked:
-            raise web.HTTPTooManyRequests(
-                text="Too many sign-in attempts",
-                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
-            )
         try:
             payload = await request.json()
         except (ValueError, json.JSONDecodeError) as exc:
             raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text="Body must be a JSON object")
-        if expected:
+        peer_key = normalize_ip(request.remote or "") or "unknown"
+        if len(auth_peer_locks) > 512:
+            auth_peer_locks.clear()
+        peer_lock = auth_peer_locks.setdefault(peer_key, asyncio.Lock())
+        async with peer_lock:
+            blocked = sites_token_limiter.check_blocked(request.remote)
+            if blocked:
+                raise web.HTTPTooManyRequests(
+                    text="Too many sign-in attempts",
+                    headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+                )
             supplied = str(payload.get("admin_token") or request.headers.get("x-token") or "").strip()
             if not supplied or not hmac.compare_digest(
                 supplied.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
             ):
                 sites_token_limiter.record_failure(request.remote)
                 raise web.HTTPUnauthorized(text="Enter the server admin token once to create the first user")
-        try:
-            async with auth_scrypt_sem:
-                user = await asyncio.to_thread(
-                    user_auth.create_initial_user,
-                    str(payload.get("username") or ""),
-                    str(payload.get("password") or ""),
-                )
-        except AlreadyInitializedError as exc:
-            raise web.HTTPConflict(text=str(exc)) from exc
-        except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-        sites_token_limiter.record_success(request.remote)
-        session_token = user_auth.create_session(user.id)
+            try:
+                async with auth_scrypt_sem:
+                    user = await asyncio.to_thread(
+                        user_auth.create_initial_user,
+                        str(payload.get("username") or ""),
+                        str(payload.get("password") or ""),
+                    )
+            except AlreadyInitializedError as exc:
+                raise web.HTTPConflict(text=str(exc)) from exc
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from exc
+            sites_token_limiter.record_success(request.remote)
+            session_token = user_auth.create_session(user.id)
         resp = web.json_response(
             {"ok": True, "user": {"username": user.username, "role": user.role}},
             headers={"Cache-Control": "no-store"},

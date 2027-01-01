@@ -217,22 +217,37 @@ class AuthStore:
         clean_user = str(username or "").strip()
         pw_hash = hash_password(password)
         now = int(time.time())
-        with self._connect() as conn:
+        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT id FROM users WHERE username_lower = ?",
                 (clean_user.lower(),),
             ).fetchone()
             if row is None:
+                conn.execute("ROLLBACK")
                 raise ValueError(f"User '{clean_user}' not found.")
             uid = int(row["id"])
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (pw_hash, now, uid),
             )
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK")
+                raise ValueError(f"User '{clean_user}' not found.")
             if keep_token_hash:
                 conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (uid, keep_token_hash))
             else:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def delete_user(self, username: str) -> None:
         clean_user = str(username or "").strip()

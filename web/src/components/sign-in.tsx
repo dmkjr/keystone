@@ -88,7 +88,7 @@ export function SignIn({
     )
   }
 
-  if (mode === "token") {
+  if (mode === "token" && authStatus === "ready" && transportAllowed) {
     return (
       <form
         className="mx-auto mt-10 max-w-sm space-y-3 rounded-xl border bg-card p-5"
@@ -133,13 +133,6 @@ export function SignIn({
         <p role="alert" className="text-sm text-destructive">Could not check Keystone sign-in status.</p>
         <div className="flex items-center gap-2">
           {onRetryAuth && <Button type="button" onClick={onRetryAuth}>Retry</Button>}
-          <button
-            type="button"
-            className="text-xs text-muted-foreground underline-offset-4 hover:underline"
-            onClick={() => setMode("token")}
-          >
-            Use admin token
-          </button>
         </div>
       </div>
     )

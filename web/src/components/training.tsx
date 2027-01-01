@@ -122,13 +122,15 @@ function Rail({ ctx, route }: { ctx: TrainingContext; route: TrainingRoute }) {
   )
 }
 
-export function Training({ enabled, token, onToken, authenticated, hasUsers, tokenConfigured, onSignedIn, route, cameraName }: {
+export function Training({ enabled, token, onToken, authenticated, hasUsers, canBootstrap, tokenConfigured, authStatus, onSignedIn, route, cameraName }: {
   enabled: boolean
   token: string
   onToken: (token: string) => void
   authenticated: boolean
   hasUsers: boolean
+  canBootstrap: boolean
   tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
   onSignedIn: () => void
   route: TrainingRoute
   cameraName: (id: string) => string
@@ -206,7 +208,10 @@ export function Training({ enabled, token, onToken, authenticated, hasUsers, tok
         why="Sign in to review detected faces and manage custom models."
         rejected={denied}
         hasUsers={hasUsers}
+        canBootstrap={canBootstrap}
         tokenConfigured={tokenConfigured}
+        authStatus={authStatus}
+        onRetryAuth={onSignedIn}
         onSignedIn={() => { setDenied(null); onSignedIn() }}
         onToken={(next) => { setDenied(null); onToken(next) }}
       />

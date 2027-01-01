@@ -26,6 +26,10 @@ _MIN_PASSWORD_LEN = 8
 _MAX_PASSWORD_LEN = 256
 
 
+class AlreadyInitializedError(ValueError):
+    """Raised when initial admin bootstrap is attempted after a user already exists."""
+
+
 @dataclass(frozen=True)
 class AuthUser:
     id: int
@@ -157,6 +161,36 @@ class AuthStore:
                 "SELECT id, username, role, created_at, updated_at FROM users ORDER BY username_lower ASC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def create_initial_user(self, username: str, password: str, *, role: str = "admin") -> AuthUser:
+        """Atomically create the first admin account inside a BEGIN IMMEDIATE transaction."""
+        clean_user = validate_username(username)
+        pw_hash = hash_password(password)
+        now = int(time.time())
+        clean_role = "admin" if role not in {"admin"} else role
+        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            if existing > 0:
+                conn.execute("ROLLBACK")
+                raise AlreadyInitializedError("An admin account already exists; sign in instead.")
+            cur = conn.execute(
+                "INSERT INTO users(username, username_lower, password_hash, role, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (clean_user, clean_user.lower(), pw_hash, clean_role, now, now),
+            )
+            uid = int(cur.lastrowid or 0)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return AuthUser(id=uid, username=clean_user, role=clean_role, created_at=now)
 
     def create_user(self, username: str, password: str, *, role: str = "admin") -> AuthUser:
         clean_user = validate_username(username)

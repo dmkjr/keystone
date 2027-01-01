@@ -114,7 +114,9 @@ export default function App() {
                 authenticated={data.authenticated}
                 authUser={data.authUser}
                 hasUsers={data.hasUsers}
+                canBootstrap={data.canBootstrap}
                 tokenConfigured={data.tokenConfigured}
+                authStatus={data.authStatus}
                 onSignedIn={data.refreshAuth}
                 onLogout={data.logout}
                 cameras={[...cameras, ...(seen ?? [])]}
@@ -127,7 +129,9 @@ export default function App() {
                 onToken={data.setAdminToken}
                 authenticated={data.authenticated}
                 hasUsers={data.hasUsers}
+                canBootstrap={data.canBootstrap}
                 tokenConfigured={data.tokenConfigured}
+                authStatus={data.authStatus}
                 onSignedIn={data.refreshAuth}
                 route={route}
                 cameraName={cameraName}

@@ -44,7 +44,9 @@ export interface KeystoneData {
   setAdminToken: (token: string) => void
   authUser: { username: string; role: string } | null
   hasUsers: boolean
+  canBootstrap: boolean
   tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
   authenticated: boolean
   refreshAuth: () => void
   logout: () => Promise<void>
@@ -148,8 +150,10 @@ export function useKeystoneData(): KeystoneData {
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
   const [authUser, setAuthUser] = useState<{ username: string; role: string } | null>(null)
-  const [hasUsers, setHasUsers] = useState<boolean>(false)
+  const [hasUsers, setHasUsers] = useState<boolean>(true)
+  const [canBootstrap, setCanBootstrap] = useState<boolean>(false)
   const [tokenConfigured, setTokenConfigured] = useState<boolean>(false)
+  const [authStatus, setAuthStatus] = useState<"loading" | "ready" | "error">("loading")
   const [authRevision, setAuthRevision] = useState<number>(0)
   const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
@@ -280,32 +284,45 @@ export function useKeystoneData(): KeystoneData {
     const headers: Record<string, string> = {}
     if (adminToken) headers["x-token"] = adminToken
     fetch("api/auth/me", { cache: "no-store", credentials: "same-origin", headers })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((body: { user?: { username: string; role: string } | null; hasUsers?: boolean; tokenConfigured?: boolean } | null) => {
-        if (cancelled || !body) return
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return (await res.json()) as {
+          user?: { username: string; role: string } | null
+          hasUsers?: boolean
+          canBootstrap?: boolean
+          tokenConfigured?: boolean
+        }
+      })
+      .then((body) => {
+        if (cancelled) return
         setAuthUser(body.user ?? null)
         setHasUsers(Boolean(body.hasUsers))
+        setCanBootstrap(Boolean(body.canBootstrap))
         setTokenConfigured(Boolean(body.tokenConfigured))
+        setAuthStatus("ready")
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!cancelled) setAuthStatus("error")
+      })
     return () => { cancelled = true }
   }, [pollable, adminToken, authRevision])
 
   const refreshAuth = useCallback(() => {
+    setAuthStatus("loading")
     setAuthRevision((n) => n + 1)
     setSiteRevision((n) => n + 1)
   }, [])
 
   const logout = useCallback(async () => {
-    try {
-      await fetch("api/auth/logout", { method: "POST", cache: "no-store", credentials: "same-origin" })
-    } finally {
-      setAuthUser(null)
-      setAdminToken("")
-      setSiteDetails([])
-      setSitesAuthorized(false)
-      setAuthRevision((n) => n + 1)
+    const res = await fetch("api/auth/logout", { method: "POST", cache: "no-store", credentials: "same-origin" })
+    if (!res.ok) {
+      throw new Error((await res.text()).trim() || "Sign-out failed. Try again.")
     }
+    setAuthUser(null)
+    setAdminToken("")
+    setSiteDetails([])
+    setSitesAuthorized(false)
+    setAuthRevision((n) => n + 1)
   }, [setAdminToken])
 
   const authenticated = Boolean(authUser) || Boolean(adminToken)
@@ -378,7 +395,9 @@ export function useKeystoneData(): KeystoneData {
     setAdminToken,
     authUser,
     hasUsers,
+    canBootstrap,
     tokenConfigured,
+    authStatus,
     authenticated,
     refreshAuth,
     logout,

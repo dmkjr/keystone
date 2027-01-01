@@ -249,7 +249,20 @@ function AccountUsersPanel({
             {authUser ? `Signed in as ${authUser.username}.` : "Signed in with server admin token."} Local accounts sign in with username and password.
           </p>
         </div>
-        <Button size="sm" variant="outline" onClick={() => void onLogout()}>Sign out</Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            setMsg(null)
+            void onLogout().catch((err: unknown) => {
+              setMsg(err instanceof Error ? err.message : "Sign-out failed. Your session may still be active—try again.")
+            }).finally(() => setBusy(false))
+          }}
+        >
+          Sign out
+        </Button>
       </div>
       {users.length > 0 && (
         <ul className="divide-y rounded-lg border text-sm">
@@ -293,7 +306,9 @@ export function Settings({
   authenticated,
   authUser,
   hasUsers,
+  canBootstrap,
   tokenConfigured,
+  authStatus,
   onSignedIn,
   onLogout,
   cameras,
@@ -308,7 +323,9 @@ export function Settings({
   authenticated: boolean
   authUser: { username: string; role: string } | null
   hasUsers: boolean
+  canBootstrap: boolean
   tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
   onSignedIn: () => void
   onLogout: () => Promise<void>
   cameras: ListedCamera[]
@@ -392,7 +409,10 @@ export function Settings({
         why="Sign in to view and change Keystone settings."
         rejected={denied}
         hasUsers={hasUsers}
+        canBootstrap={canBootstrap}
         tokenConfigured={tokenConfigured}
+        authStatus={authStatus}
+        onRetryAuth={onSignedIn}
         onSignedIn={() => { setDenied(null); onSignedIn() }}
         onToken={(next) => { setDenied(null); onToken(next) }}
       />

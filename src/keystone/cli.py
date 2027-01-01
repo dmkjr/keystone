@@ -748,11 +748,15 @@ def _cmd_users(args: argparse.Namespace) -> int:
             print("No dashboard users configured.")
             return 0
         for u in users:
-            print(f"{u["username"]}\t{u["role"]}")
+            uname = u["username"]
+            urole = u["role"]
+            print(f"{uname}\t{urole}")
         return 0
     if cmd in {"add", "passwd"}:
-        pw = args.password or getpass.getpass("Password: ")
-        if not args.password:
+        if args.password_stdin:
+            pw = sys.stdin.readline().rstrip("\r\n")
+        else:
+            pw = getpass.getpass("Password: ")
             confirm = getpass.getpass("Confirm password: ")
             if pw != confirm:
                 print("Passwords do not match.", file=sys.stderr)
@@ -837,7 +841,7 @@ def main(argv: list[str] | None = None) -> int:
         up = users_sub.add_parser(uname, help=uhelp)
         up.add_argument("username", help="Username")
         up.add_argument("-c", "--config", default=None, help="Path to YAML config file")
-        up.add_argument("--password", default="", help="Password (prompts securely if omitted)")
+        up.add_argument("--password-stdin", action="store_true", help="Read password from stdin instead of prompting")
     p_udel = users_sub.add_parser("delete", help="Delete a dashboard user")
     p_udel.add_argument("username", help="Username")
     p_udel.add_argument("-c", "--config", default=None, help="Path to YAML config file")

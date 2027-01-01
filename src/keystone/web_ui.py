@@ -57,7 +57,13 @@ from .peer_networks import parse_peer_network
 from .settings_api import register_settings_routes
 from .training import Trainer
 from .training_api import register_training_routes
-from .user_auth import SESSION_COOKIE, SESSION_TTL_SECONDS, AuthStore, _hash_token
+from .user_auth import (
+    SESSION_COOKIE,
+    SESSION_TTL_SECONDS,
+    AlreadyInitializedError,
+    AuthStore,
+    _hash_token,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -717,18 +723,32 @@ def create_status_app(
     def _clear_session_cookie(resp: web.StreamResponse, request: web.Request) -> None:
         resp.del_cookie(SESSION_COOKIE, path="/")
 
+    def _is_direct_loopback(request: web.Request) -> bool:
+        if any(
+            request.headers.get(h)
+            for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Via", "X-Forwarded-Proto", "X-Forwarded-Host")
+        ):
+            return False
+        return normalize_ip(request.remote or "") in {"127.0.0.1", "::1"}
+
     async def api_auth_me(request: web.Request) -> web.Response:
         user = _session_user(request)
         token_ok = bool(request.headers.get("x-token")) and await _sites_token_ok(request)
         has_users = user_auth.has_users() if user_auth is not None else False
         token_configured = bool(config and config.web.admin_token)
+        can_bootstrap = (
+            (user_auth is not None)
+            and (not has_users)
+            and _sites_write_allowed_from(request)
+            and (token_configured or _is_direct_loopback(request))
+        )
         return web.json_response(
             {
                 "authenticated": (user is not None) or token_ok,
                 "user": {"username": user.username, "role": user.role} if user is not None else None,
                 "hasUsers": has_users,
                 "tokenConfigured": token_configured,
-                "canBootstrap": (user_auth is not None) and (not has_users) and _sites_write_allowed_from(request),
+                "canBootstrap": can_bootstrap,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -738,8 +758,11 @@ def create_status_app(
             raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
         if not _sites_write_allowed_from(request):
             raise web.HTTPForbidden(text="Account setup requires HTTPS or a loopback connection")
-        if user_auth.has_users():
-            raise web.HTTPConflict(text="An admin account already exists; sign in instead")
+        expected = ((config.web.admin_token if config else "") or "").strip()
+        if not expected and not _is_direct_loopback(request):
+            raise web.HTTPForbidden(
+                text="Without web.admin_token, initial account setup is only allowed from loopback (127.0.0.1 / ::1)"
+            )
         blocked = sites_token_limiter.check_blocked(request.remote)
         if blocked:
             raise web.HTTPTooManyRequests(
@@ -752,7 +775,6 @@ def create_status_app(
             raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text="Body must be a JSON object")
-        expected = ((config.web.admin_token if config else "") or "").strip()
         if expected:
             supplied = str(payload.get("admin_token") or request.headers.get("x-token") or "").strip()
             if not supplied or not hmac.compare_digest(
@@ -761,7 +783,13 @@ def create_status_app(
                 sites_token_limiter.record_failure(request.remote)
                 raise web.HTTPUnauthorized(text="Enter the server admin token once to create the first user")
         try:
-            user = user_auth.create_user(str(payload.get("username") or ""), str(payload.get("password") or ""))
+            user = await asyncio.to_thread(
+                user_auth.create_initial_user,
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+            )
+        except AlreadyInitializedError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         sites_token_limiter.record_success(request.remote)
@@ -791,7 +819,9 @@ def create_status_app(
             raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text="Body must be a JSON object")
-        user = user_auth.authenticate(str(payload.get("username") or ""), str(payload.get("password") or ""))
+        user = await asyncio.to_thread(
+            user_auth.authenticate, str(payload.get("username") or ""), str(payload.get("password") or "")
+        )
         if user is None:
             sites_token_limiter.record_failure(request.remote)
             raise web.HTTPUnauthorized(text="Incorrect username or password")
@@ -836,9 +866,9 @@ def create_status_app(
             if action == "passwd":
                 cookie = request.cookies.get(SESSION_COOKIE)
                 keep_hash = _hash_token(cookie) if cookie else None
-                user_auth.set_password(username, password, keep_token_hash=keep_hash)
+                await asyncio.to_thread(user_auth.set_password, username, password, keep_token_hash=keep_hash)
             elif action == "create":
-                user_auth.create_user(username, password)
+                await asyncio.to_thread(user_auth.create_user, username, password)
             else:
                 raise ValueError(f"Unknown user action {action!r}")
         except ValueError as exc:

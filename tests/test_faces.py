@@ -1007,16 +1007,19 @@ async def test_later_caption_preserves_event_name_without_reidentifying_subject(
     worker, recognizer, vision, _, notifier, posted = worker_env
     recognizer.script = [_faces_result("Alice"), _faces_result(unknown=1), _faces_result()]
     worker.config.vision.cross_camera_context_seconds = 0
-    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    notify = await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    await notify()
     assert posted[-1]["description"] == "Alice walks to the door."
     vision.reply = "Another person arrives."
-    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_020_000))
+    notify = await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_020_000))
+    await notify()
     assert posted[-1]["description"] == "Another person arrives. Alice was identified in this event."
     assert worker.recent_events[0]["description"] == posted[-1]["description"]
     assert notifier.calls[-1]["description"] == posted[-1]["description"]
     assert not notifier.calls[-1]["identities"]
     assert not vision.calls[-1]["people"]
-    await worker._run_recognize_keyframes(_job("doorbell", "ev2", 1_040_000))
+    notify = await worker._run_recognize_keyframes(_job("doorbell", "ev2", 1_040_000))
+    await notify()
     assert "Alice" not in posted[-1]["description"]
 
 

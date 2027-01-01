@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { useRef, useCallback, useEffect, useState, type ReactNode } from "react"
 import { cn } from "cn"
 
 import { SignIn } from "@/components/sign-in"
@@ -176,12 +176,186 @@ function Panel({ title, summary, children }: { title: string; summary: string; c
   )
 }
 
-export function Settings({ page, writable, token, onToken, cameras, now, onSaved }: {
+type ManagedUser = { id: number; username: string; role: string; created_at: number }
+
+function AccountUsersPanel({
+  token,
+  authUser,
+  onLogout,
+}: {
+  token: string
+  authUser: { username: string; role: string } | null
+  onLogout: () => Promise<void>
+}) {
+  const [users, setUsers] = useState<ManagedUser[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [newUser, setNewUser] = useState("")
+  const [newPass, setNewPass] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const epochRef = useRef(0)
+
+  const loadUsers = useCallback(() => {
+    const reqEpoch = ++epochRef.current
+    adminRequest<{ users: ManagedUser[] }>(token, "api/auth/users")
+      .then((res) => {
+        if (epochRef.current === reqEpoch) {
+          setLoadError(null)
+          setUsers(res.users ?? [])
+        }
+      })
+      .catch((err: unknown) => {
+        if (epochRef.current === reqEpoch) {
+          setLoadError(err instanceof Error ? err.message : "Could not load dashboard accounts.")
+        }
+      })
+  }, [token])
+
+  useEffect(() => {
+    loadUsers()
+  }, [loadUsers])
+
+  async function addUser(event: React.FormEvent) {
+    event.preventDefault()
+    if (!newUser.trim() || !newPass) return
+    const reqEpoch = ++epochRef.current
+    setBusy(true)
+    setMsg(null)
+    try {
+      const res = await adminRequest<{ users: ManagedUser[] }>(token, "api/auth/users", {
+        action: "create",
+        username: newUser.trim(),
+        password: newPass,
+      })
+      if (epochRef.current === reqEpoch) setUsers(res.users ?? [])
+      setLoadError(null)
+      setNewUser("")
+      setNewPass("")
+      setMsg("Account created.")
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Could not create account.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeUser(username: string) {
+    const reqEpoch = ++epochRef.current
+    setBusy(true)
+    setMsg(null)
+    try {
+      const res = await adminRequest<{ users: ManagedUser[] }>(
+        token,
+        `api/auth/users/${encodeURIComponent(username)}`,
+        undefined,
+        "DELETE",
+      )
+      if (epochRef.current === reqEpoch) setUsers(res.users ?? [])
+      setLoadError(null)
+      setMsg(`Removed ${username}.`)
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Could not remove account.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="rounded-xl border bg-card p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-semibold">Dashboard accounts</h2>
+          <p className="text-xs text-muted-foreground">
+            {authUser ? `Signed in as ${authUser.username}.` : "Signed in with server admin token."} Local accounts sign in with username and password.
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true)
+            setMsg(null)
+            void onLogout().catch((err: unknown) => {
+              setMsg(err instanceof Error ? err.message : "Sign-out failed. Your session may still be active—try again.")
+            }).finally(() => setBusy(false))
+          }}
+        >
+          Sign out
+        </Button>
+      </div>
+      {loadError && (
+        <div className="flex items-center justify-between gap-2 text-xs text-destructive" role="alert">
+          <span>{loadError}</span>
+          <Button size="xs" variant="outline" onClick={loadUsers}>Retry</Button>
+        </div>
+      )}
+      {users.length > 0 && (
+        <ul className="divide-y rounded-lg border text-sm">
+          {users.map((u) => (
+            <li key={u.id} className="flex items-center justify-between gap-2 px-3 py-2">
+              <span className="font-medium">{u.username} <span className="text-xs text-muted-foreground">({u.role})</span></span>
+              {users.length > 1 && (
+                <Button size="xs" variant="ghost" disabled={busy} onClick={() => void removeUser(u.username)}>Remove</Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <form className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]" onSubmit={(e) => void addUser(e)}>
+        <Input
+          type="text"
+          placeholder="New username"
+          autoComplete="off"
+          value={newUser}
+          onChange={(e) => setNewUser(e.target.value)}
+        />
+        <Input
+          type="password"
+          placeholder="Password (min 8 chars)"
+          autoComplete="new-password"
+          value={newPass}
+          onChange={(e) => setNewPass(e.target.value)}
+        />
+        <Button type="submit" size="sm" disabled={busy || !newUser.trim() || newPass.length < 8}>Add user</Button>
+      </form>
+      {msg && <p role="status" className="text-xs text-muted-foreground">{msg}</p>}
+    </section>
+  )
+}
+
+export function Settings({
+  page,
+  writable,
+  token,
+  onToken,
+  authenticated,
+  authUser,
+  hasUsers,
+  canBootstrap,
+  transportAllowed,
+  tokenConfigured,
+  authStatus,
+  onSignedIn,
+  onLogout,
+  cameras,
+  now,
+  onSaved,
+}: {
   page: string
   /** Whether the server has an admin token at all. */
   writable: boolean
   token: string
   onToken: (token: string) => void
+  authenticated: boolean
+  authUser: { username: string; role: string } | null
+  hasUsers: boolean
+  canBootstrap: boolean
+  transportAllowed: boolean
+  tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
+  onSignedIn: () => void
+  onLogout: () => Promise<void>
   cameras: ListedCamera[]
   now: number
   onSaved: () => void
@@ -204,14 +378,14 @@ export function Settings({ page, writable, token, onToken, cameras, now, onSaved
   }, [])
 
   useEffect(() => {
-    if (!writable || !token || denied) return
+    if (!writable || !authenticated || denied) return
     let cancelled = false
     adminRequest<SettingsData>(token, "api/settings").then(
       (next) => { if (!cancelled) setData(next) },
       (failure: unknown) => { if (!cancelled) fail(failure) },
     )
     return () => { cancelled = true }
-  }, [writable, token, denied, fail])
+  }, [writable, authenticated, token, denied, fail])
 
   useEffect(() => {
     if (restartedAt === null) return
@@ -256,12 +430,19 @@ export function Settings({ page, writable, token, onToken, cameras, now, onSaved
       </Empty>
     )
   }
-  if (!token || denied) {
+  if (!authenticated || denied) {
     return (
       <SignIn
         title="Settings"
-        why="Changing settings needs the admin token (web.admin_token on the server)."
+        why="Sign in to view and change Keystone settings."
         rejected={denied}
+        hasUsers={hasUsers}
+        canBootstrap={canBootstrap}
+        transportAllowed={transportAllowed}
+        tokenConfigured={tokenConfigured}
+        authStatus={authStatus}
+        onRetryAuth={onSignedIn}
+        onSignedIn={() => { setDenied(null); onSignedIn() }}
         onToken={(next) => { setDenied(null); onToken(next) }}
       />
     )
@@ -352,6 +533,7 @@ export function Settings({ page, writable, token, onToken, cameras, now, onSaved
             </details>
           )}
         </fieldset>
+        <AccountUsersPanel token={token} authUser={authUser} onLogout={onLogout} />
         <p className="text-xs text-muted-foreground">
           Addresses, ports, file locations and dashboard access stay in config.yaml on the server, so a mistake here cannot lock you out.
         </p>

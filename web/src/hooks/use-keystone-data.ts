@@ -42,6 +42,15 @@ export interface KeystoneData {
   /** Site-admin token from web.admin_token; empty means site writes are off. */
   adminToken: string
   setAdminToken: (token: string) => void
+  authUser: { username: string; role: string } | null
+  hasUsers: boolean
+  canBootstrap: boolean
+  transportAllowed: boolean
+  tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
+  authenticated: boolean
+  refreshAuth: () => void
+  logout: () => Promise<void>
 }
 
 function readSeed(): InitialPayload {
@@ -141,6 +150,14 @@ export function useKeystoneData(): KeystoneData {
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
+  const [authUser, setAuthUser] = useState<{ username: string; role: string } | null>(null)
+  const [serverAuthenticated, setServerAuthenticated] = useState<boolean>(false)
+  const [hasUsers, setHasUsers] = useState<boolean>(true)
+  const [canBootstrap, setCanBootstrap] = useState<boolean>(false)
+  const [transportAllowed, setTransportAllowed] = useState<boolean>(false)
+  const [tokenConfigured, setTokenConfigured] = useState<boolean>(false)
+  const [authStatus, setAuthStatus] = useState<"loading" | "ready" | "error">("loading")
+  const [authRevision, setAuthRevision] = useState<number>(0)
   const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
@@ -265,13 +282,77 @@ export function useKeystoneData(): KeystoneData {
   // The full site view (console hosts, IPs, adoption CIDRs) is gated exactly like
   // a write, so it is only fetched once an admin token is present.
   useEffect(() => {
-    if (!pollable || !adminToken) return
+    if (!pollable) return
+    let cancelled = false
+    const secureOrigin =
+      window.location.protocol === "https:" ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1" ||
+      window.location.hostname === "[::1]"
+    const headers: Record<string, string> = {}
+    if (adminToken && secureOrigin) headers["x-token"] = adminToken
+    fetch("api/auth/me", { cache: "no-store", credentials: "same-origin", headers })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return (await res.json()) as {
+          authenticated?: boolean
+          user?: { username: string; role: string } | null
+          hasUsers?: boolean
+          canBootstrap?: boolean
+          transportAllowed?: boolean
+          tokenConfigured?: boolean
+        }
+      })
+      .then((body) => {
+        if (cancelled) return
+        const nextUser = body.user ?? null
+        setAuthUser(nextUser)
+        setServerAuthenticated(Boolean(body.authenticated))
+        setHasUsers(Boolean(body.hasUsers))
+        setCanBootstrap(Boolean(body.canBootstrap))
+        setTransportAllowed(Boolean(body.transportAllowed))
+        setTokenConfigured(Boolean(body.tokenConfigured))
+        if (nextUser && adminToken) setAdminToken("")
+        setAuthStatus("ready")
+      })
+      .catch(() => {
+        if (!cancelled) setAuthStatus("error")
+      })
+    return () => { cancelled = true }
+  }, [pollable, adminToken, authRevision, setAdminToken])
+
+  const refreshAuth = useCallback(() => {
+    setAuthStatus("loading")
+    setAuthRevision((n) => n + 1)
+    setSiteRevision((n) => n + 1)
+  }, [])
+
+  const logout = useCallback(async () => {
+    const res = await fetch("api/auth/logout", { method: "POST", cache: "no-store", credentials: "same-origin" })
+    if (!res.ok) {
+      throw new Error((await res.text()).trim() || "Sign-out failed. Try again.")
+    }
+    setAuthUser(null)
+    setServerAuthenticated(false)
+    setAdminToken("")
+    setSiteDetails([])
+    setSitesAuthorized(false)
+    setAuthRevision((n) => n + 1)
+  }, [setAdminToken])
+
+  const authenticated = Boolean(authUser) || serverAuthenticated
+
+  useEffect(() => {
+    if (!pollable || !authenticated) return
     let cancelled = false
     const load = async () => {
       try {
+        const headers: Record<string, string> = {}
+        if (adminToken) headers["x-token"] = adminToken
         const res = await fetch("api/sites", {
           cache: "no-store",
-          headers: { "x-token": adminToken },
+          credentials: "same-origin",
+          headers,
         })
         if (!res.ok) return
         const body = (await res.json()) as { sites?: Site[]; authorized?: boolean }
@@ -287,14 +368,17 @@ export function useKeystoneData(): KeystoneData {
       window.clearTimeout(timer)
       cancelled = true
     }
-  }, [pollable, adminToken, siteRevision])
+  }, [pollable, adminToken, authenticated, siteRevision])
 
   const saveSite = useCallback(
     async (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => {
+      const headers: Record<string, string> = { "content-type": "application/json" }
+      if (adminToken) headers["x-token"] = adminToken
       const response = await fetch("api/sites", {
         method: "PUT",
         cache: "no-store",
-        headers: { "content-type": "application/json", "x-token": adminToken },
+        credentials: "same-origin",
+        headers,
         body: JSON.stringify({ sites: { [id]: patch }, operation }),
       })
       if (!response.ok) throw new Error(await response.text() || "Site update failed")
@@ -324,5 +408,14 @@ export function useKeystoneData(): KeystoneData {
     sitesAuthorized,
     adminToken,
     setAdminToken,
+    authUser,
+    hasUsers,
+    canBootstrap,
+    transportAllowed,
+    tokenConfigured,
+    authStatus,
+    authenticated,
+    refreshAuth,
+    logout,
   }
 }

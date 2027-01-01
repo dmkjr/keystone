@@ -122,10 +122,17 @@ function Rail({ ctx, route }: { ctx: TrainingContext; route: TrainingRoute }) {
   )
 }
 
-export function Training({ enabled, token, onToken, route, cameraName }: {
+export function Training({ enabled, token, onToken, authenticated, hasUsers, canBootstrap, transportAllowed, tokenConfigured, authStatus, onSignedIn, route, cameraName }: {
   enabled: boolean
   token: string
   onToken: (token: string) => void
+  authenticated: boolean
+  hasUsers: boolean
+  canBootstrap: boolean
+  transportAllowed: boolean
+  tokenConfigured: boolean
+  authStatus: "loading" | "ready" | "error"
+  onSignedIn: () => void
   route: TrainingRoute
   cameraName: (id: string) => string
 }) {
@@ -154,7 +161,7 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
     }
   }, [token, fail])
   useEffect(() => {
-    if (!enabled || !token || denied) return
+    if (!enabled || !authenticated || denied) return
     const first = setTimeout(() => void refresh(), 0)
     const timer = window.setInterval(() => {
       if (!document.hidden && !working.current) void refresh()
@@ -163,7 +170,7 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
       clearTimeout(first)
       window.clearInterval(timer)
     }
-  }, [enabled, token, denied, refresh])
+  }, [enabled, authenticated, denied, refresh])
 
   const act = useCallback(async (data: Record<string, unknown>, label = "save") => {
     if (working.current) return null
@@ -195,12 +202,19 @@ export function Training({ enabled, token, onToken, route, cameraName }: {
       </Empty>
     )
   }
-  if (!token || denied) {
+  if (!authenticated || denied) {
     return (
       <SignIn
         title="Teach Keystone"
-        why="Training shows photos of people and changes what Protect reports, so it needs the admin token (web.admin_token on the server)."
+        why="Sign in to review detected faces and manage custom models."
         rejected={denied}
+        hasUsers={hasUsers}
+        canBootstrap={canBootstrap}
+        transportAllowed={transportAllowed}
+        tokenConfigured={tokenConfigured}
+        authStatus={authStatus}
+        onRetryAuth={onSignedIn}
+        onSignedIn={() => { setDenied(null); onSignedIn() }}
         onToken={(next) => { setDenied(null); onToken(next) }}
       />
     )

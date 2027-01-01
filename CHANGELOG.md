@@ -2,6 +2,27 @@
 
 [Detailed fork release notes](CHANGELOG-fork-history.md)
 
+## 0.1.28
+
+2027-01-01 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.28)
+
+Changelog for dashboard sign-in and Protect updates <!-- refs: ac17d9e -->
+
+### Features
+
+- Set up the first administrator with the existing token, manage local users in Settings or the CLI, and sign out of cookie sessions while keeping API token support. [`ac17d9e`](https://github.com/seeARMS/keystone/commit/ac17d9e5275b104dc7c7dc749d698b5654d664e9)
+- Improve motion coverage in multi-crop detection. [`08fc0bb`](https://github.com/seeARMS/keystone/commit/08fc0bb4edcad00c92621286d25d4b8c41f4a852)
+- Keep stationary objects from displacing moving detections. [`601ded2`](https://github.com/seeARMS/keystone/commit/601ded24787fdfc106b64efefe528b846d8f3948)
+- Document AI Port snapshot uploads. [`35ba9c4`](https://github.com/seeARMS/keystone/commit/35ba9c4d10792e5b4df136af6847432ec51367f5)
+- Update minimatch for the dashboard. [`ec710de`](https://github.com/seeARMS/keystone/commit/ec710defa07da1ab12d0a377906454c67e62f655)
+- Reduce false alerts from moving fixtures. [`8c4ecb7`](https://github.com/seeARMS/keystone/commit/8c4ecb7512e9b9931166b9faad7ad449ec3a35e5)
+- Offer optional MQTT snapshots and speech transcripts. [`8eeec2e`](https://github.com/seeARMS/keystone/commit/8eeec2eac9292e432ecf9a01dd6d9b84cc0b08f8)
+- Renew Protect sessions after PostgreSQL restarts. [`4058389`](https://github.com/seeARMS/keystone/commit/40583890a0214c44e898746b97288b09836a2264)
+- Respond to Protect when speech downloads fail. [`4f55711`](https://github.com/seeARMS/keystone/commit/4f557110e515a1a163052f26eff3ecc57b7a984e)
+- Reduce false alerts from spiderwebs at night. [`acfc9b4`](https://github.com/seeARMS/keystone/commit/acfc9b48dc762ccfa76f61940db474beab66babf)
+- Add illustrated release notes. [`1a785a8`](https://github.com/seeARMS/keystone/commit/1a785a81702169262828382d795a0690df509eb3)
+- Optionally filter stationary plate names. [`3b87daa`](https://github.com/seeARMS/keystone/commit/3b87daa51f56492b41fc000ea4a85dab1bb3e829)
+
 ## 0.1.27
 
 2026-12-28 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.27)

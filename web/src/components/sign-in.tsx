@@ -75,33 +75,6 @@ export function SignIn({
     }
   }
 
-  if (authStatus === "loading") {
-    return (
-      <div className="mx-auto mt-10 max-w-sm rounded-xl border bg-card p-5 text-sm text-muted-foreground" role="status">
-        Checking sign-in status…
-      </div>
-    )
-  }
-
-  if (authStatus === "error") {
-    return (
-      <div className="mx-auto mt-10 max-w-sm space-y-3 rounded-xl border bg-card p-5">
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        <p role="alert" className="text-sm text-destructive">Could not check Keystone sign-in status.</p>
-        <div className="flex items-center gap-2">
-          {onRetryAuth && <Button type="button" onClick={onRetryAuth}>Retry</Button>}
-          <button
-            type="button"
-            className="text-xs text-muted-foreground underline-offset-4 hover:underline"
-            onClick={() => setMode("token")}
-          >
-            Use admin token
-          </button>
-        </div>
-      </div>
-    )
-  }
-
   if (mode === "token") {
     return (
       <form
@@ -129,6 +102,33 @@ export function SignIn({
           </button>
         </div>
       </form>
+    )
+  }
+
+  if (authStatus === "loading") {
+    return (
+      <div className="mx-auto mt-10 max-w-sm rounded-xl border bg-card p-5 text-sm text-muted-foreground" role="status">
+        Checking sign-in status…
+      </div>
+    )
+  }
+
+  if (authStatus === "error") {
+    return (
+      <div className="mx-auto mt-10 max-w-sm space-y-3 rounded-xl border bg-card p-5">
+        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <p role="alert" className="text-sm text-destructive">Could not check Keystone sign-in status.</p>
+        <div className="flex items-center gap-2">
+          {onRetryAuth && <Button type="button" onClick={onRetryAuth}>Retry</Button>}
+          <button
+            type="button"
+            className="text-xs text-muted-foreground underline-offset-4 hover:underline"
+            onClick={() => setMode("token")}
+          >
+            Use admin token
+          </button>
+        </div>
+      </div>
     )
   }
 

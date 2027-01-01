@@ -150,6 +150,7 @@ export function useKeystoneData(): KeystoneData {
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
   const [authUser, setAuthUser] = useState<{ username: string; role: string } | null>(null)
+  const [serverAuthenticated, setServerAuthenticated] = useState<boolean>(false)
   const [hasUsers, setHasUsers] = useState<boolean>(true)
   const [canBootstrap, setCanBootstrap] = useState<boolean>(false)
   const [tokenConfigured, setTokenConfigured] = useState<boolean>(false)
@@ -287,6 +288,7 @@ export function useKeystoneData(): KeystoneData {
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return (await res.json()) as {
+          authenticated?: boolean
           user?: { username: string; role: string } | null
           hasUsers?: boolean
           canBootstrap?: boolean
@@ -295,17 +297,20 @@ export function useKeystoneData(): KeystoneData {
       })
       .then((body) => {
         if (cancelled) return
-        setAuthUser(body.user ?? null)
+        const nextUser = body.user ?? null
+        setAuthUser(nextUser)
+        setServerAuthenticated(Boolean(body.authenticated))
         setHasUsers(Boolean(body.hasUsers))
         setCanBootstrap(Boolean(body.canBootstrap))
         setTokenConfigured(Boolean(body.tokenConfigured))
+        if (nextUser && adminToken) setAdminToken("")
         setAuthStatus("ready")
       })
       .catch(() => {
         if (!cancelled) setAuthStatus("error")
       })
     return () => { cancelled = true }
-  }, [pollable, adminToken, authRevision])
+  }, [pollable, adminToken, authRevision, setAdminToken])
 
   const refreshAuth = useCallback(() => {
     setAuthStatus("loading")
@@ -319,13 +324,14 @@ export function useKeystoneData(): KeystoneData {
       throw new Error((await res.text()).trim() || "Sign-out failed. Try again.")
     }
     setAuthUser(null)
+    setServerAuthenticated(false)
     setAdminToken("")
     setSiteDetails([])
     setSitesAuthorized(false)
     setAuthRevision((n) => n + 1)
   }, [setAdminToken])
 
-  const authenticated = Boolean(authUser) || Boolean(adminToken)
+  const authenticated = Boolean(authUser) || serverAuthenticated
 
   useEffect(() => {
     if (!pollable || !authenticated) return

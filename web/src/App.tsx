@@ -107,8 +107,9 @@ export default function App() {
             ? <p role="status" className="mt-10 text-center text-sm text-muted-foreground">Connecting to Keystone…</p>
             : settings ? (
               <Settings
+                key={data.authUser?.username ?? (data.adminToken ? "token" : "anon")}
                 page={settings.page}
-                writable={Boolean(status.sitesWritable) || data.hasUsers}
+                writable={Boolean(status.sitesWritable) || data.hasUsers || data.canBootstrap}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
                 authenticated={data.authenticated}

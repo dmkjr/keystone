@@ -232,17 +232,30 @@ class AuthStore:
 
     def delete_user(self, username: str) -> None:
         clean_user = str(username or "").strip()
-        with self._connect() as conn:
+        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             count = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
             row = conn.execute(
                 "SELECT id FROM users WHERE username_lower = ?",
                 (clean_user.lower(),),
             ).fetchone()
             if row is None:
+                conn.execute("ROLLBACK")
                 raise ValueError(f"User '{clean_user}' not found.")
             if count <= 1:
+                conn.execute("ROLLBACK")
                 raise ValueError("Cannot delete the last remaining admin user.")
             conn.execute("DELETE FROM users WHERE id = ?", (int(row["id"]),))
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def authenticate(self, username: str, password: str) -> AuthUser | None:
         clean_user = str(username or "").strip()
@@ -265,6 +278,61 @@ class AuthStore:
             role=str(row["role"]),
             created_at=int(row["created_at"]),
         )
+
+    def authenticate_and_create_session(
+        self, username: str, password: str, *, ttl_seconds: int = SESSION_TTL_SECONDS
+    ) -> tuple[AuthUser, str] | None:
+        """Verify password and atomically issue a session only if password_hash is still current."""
+        clean_user = str(username or "").strip()
+        if not clean_user or not password:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, username, password_hash, role, created_at FROM users WHERE username_lower = ?",
+                (clean_user.lower(),),
+            ).fetchone()
+        if row is None:
+            hashlib.scrypt(b"dummy", salt=b"0" * 16, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_SCRYPT_DKLEN)
+            return None
+        verified_hash = str(row["password_hash"])
+        if not verify_password(password, verified_hash):
+            return None
+        uid = int(row["id"])
+        token = secrets.token_urlsafe(32)
+        thash = _hash_token(token)
+        now = int(time.time())
+        expires = now + max(60, int(ttl_seconds))
+        conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT id, username, password_hash, role, created_at FROM users WHERE id = ?",
+                (uid,),
+            ).fetchone()
+            if current is None or not hmac.compare_digest(str(current["password_hash"]), verified_hash):
+                conn.execute("ROLLBACK")
+                return None
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO sessions(token_hash, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+                (thash, uid, now, expires, now),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        user = AuthUser(
+            id=int(current["id"]),
+            username=str(current["username"]),
+            role=str(current["role"]),
+            created_at=int(current["created_at"]),
+        )
+        return user, token
 
     def create_session(self, user_id: int, *, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:
         token = secrets.token_urlsafe(32)

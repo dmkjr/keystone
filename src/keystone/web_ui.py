@@ -524,6 +524,8 @@ def create_status_app(
     sites_write_lock = asyncio.Lock()
     sites_token_limiter = AuthRateLimiter()
     user_auth = AuthStore(config.state_dir) if config is not None else None
+    auth_scrypt_sem = asyncio.Semaphore(2)
+    auth_peer_locks: dict[str, asyncio.Lock] = {}
 
     def _session_user(request: web.Request):
         if user_auth is None:
@@ -783,11 +785,12 @@ def create_status_app(
                 sites_token_limiter.record_failure(request.remote)
                 raise web.HTTPUnauthorized(text="Enter the server admin token once to create the first user")
         try:
-            user = await asyncio.to_thread(
-                user_auth.create_initial_user,
-                str(payload.get("username") or ""),
-                str(payload.get("password") or ""),
-            )
+            async with auth_scrypt_sem:
+                user = await asyncio.to_thread(
+                    user_auth.create_initial_user,
+                    str(payload.get("username") or ""),
+                    str(payload.get("password") or ""),
+                )
         except AlreadyInitializedError as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
         except ValueError as exc:
@@ -807,26 +810,34 @@ def create_status_app(
             raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
         if not _sites_write_allowed_from(request):
             raise web.HTTPForbidden(text="Sign-in requires HTTPS or a loopback connection")
-        blocked = sites_token_limiter.check_blocked(request.remote)
-        if blocked:
-            raise web.HTTPTooManyRequests(
-                text="Too many sign-in attempts",
-                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
-            )
         try:
             payload = await request.json()
         except (ValueError, json.JSONDecodeError) as exc:
             raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text="Body must be a JSON object")
-        user = await asyncio.to_thread(
-            user_auth.authenticate, str(payload.get("username") or ""), str(payload.get("password") or "")
-        )
-        if user is None:
-            sites_token_limiter.record_failure(request.remote)
-            raise web.HTTPUnauthorized(text="Incorrect username or password")
-        sites_token_limiter.record_success(request.remote)
-        session_token = user_auth.create_session(user.id)
+        peer_key = normalize_ip(request.remote or "") or "unknown"
+        if len(auth_peer_locks) > 512:
+            auth_peer_locks.clear()
+        peer_lock = auth_peer_locks.setdefault(peer_key, asyncio.Lock())
+        async with peer_lock:
+            blocked = sites_token_limiter.check_blocked(request.remote)
+            if blocked:
+                raise web.HTTPTooManyRequests(
+                    text="Too many sign-in attempts",
+                    headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+                )
+            async with auth_scrypt_sem:
+                result = await asyncio.to_thread(
+                    user_auth.authenticate_and_create_session,
+                    str(payload.get("username") or ""),
+                    str(payload.get("password") or ""),
+                )
+            if result is None:
+                sites_token_limiter.record_failure(request.remote)
+                raise web.HTTPUnauthorized(text="Incorrect username or password")
+            sites_token_limiter.record_success(request.remote)
+            user, session_token = result
         resp = web.json_response(
             {"ok": True, "user": {"username": user.username, "role": user.role}},
             headers={"Cache-Control": "no-store"},
@@ -866,9 +877,11 @@ def create_status_app(
             if action == "passwd":
                 cookie = request.cookies.get(SESSION_COOKIE)
                 keep_hash = _hash_token(cookie) if cookie else None
-                await asyncio.to_thread(user_auth.set_password, username, password, keep_token_hash=keep_hash)
+                async with auth_scrypt_sem:
+                    await asyncio.to_thread(user_auth.set_password, username, password, keep_token_hash=keep_hash)
             elif action == "create":
-                await asyncio.to_thread(user_auth.create_user, username, password)
+                async with auth_scrypt_sem:
+                    await asyncio.to_thread(user_auth.create_user, username, password)
             else:
                 raise ValueError(f"Unknown user action {action!r}")
         except ValueError as exc:

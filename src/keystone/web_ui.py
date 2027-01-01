@@ -57,6 +57,7 @@ from .peer_networks import parse_peer_network
 from .settings_api import register_settings_routes
 from .training import Trainer
 from .training_api import register_training_routes
+from .user_auth import SESSION_COOKIE, SESSION_TTL_SECONDS, AuthStore, _hash_token
 
 LOG = logging.getLogger(__name__)
 
@@ -516,6 +517,15 @@ def create_status_app(
 
     sites_write_lock = asyncio.Lock()
     sites_token_limiter = AuthRateLimiter()
+    user_auth = AuthStore(config.state_dir) if config is not None else None
+
+    def _session_user(request: web.Request):
+        if user_auth is None:
+            return None
+        cookie = request.cookies.get(SESSION_COOKIE)
+        if not cookie:
+            return None
+        return user_auth.verify_session(cookie)
 
     async def _sites_token_ok(request: web.Request) -> bool:
         """Rate-limited x-token check shared by GET(full)/PUT /api/sites.
@@ -527,7 +537,7 @@ def create_status_app(
         """
         got = str(request.headers.get("x-token") or "").strip()
         if not got:
-            return False
+            return _session_user(request) is not None
         blocked = sites_token_limiter.check_blocked(request.remote)
         if blocked:
             raise web.HTTPTooManyRequests(
@@ -693,8 +703,168 @@ def create_status_app(
         register_training_routes(
             app, trainer, authorize_admin, lambda: sorted(config.sites) if config else [],
         )
+    def _set_session_cookie(resp: web.StreamResponse, request: web.Request, token: str) -> None:
+        resp.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=SESSION_TTL_SECONDS,
+            path="/",
+            httponly=True,
+            samesite="Strict",
+            secure=bool(request.secure),
+        )
+
+    def _clear_session_cookie(resp: web.StreamResponse, request: web.Request) -> None:
+        resp.del_cookie(SESSION_COOKIE, path="/")
+
+    async def api_auth_me(request: web.Request) -> web.Response:
+        user = _session_user(request)
+        token_ok = bool(request.headers.get("x-token")) and await _sites_token_ok(request)
+        has_users = user_auth.has_users() if user_auth is not None else False
+        token_configured = bool(config and config.web.admin_token)
+        return web.json_response(
+            {
+                "authenticated": (user is not None) or token_ok,
+                "user": {"username": user.username, "role": user.role} if user is not None else None,
+                "hasUsers": has_users,
+                "tokenConfigured": token_configured,
+                "canBootstrap": (user_auth is not None) and (not has_users) and _sites_write_allowed_from(request),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_auth_setup(request: web.Request) -> web.Response:
+        if user_auth is None:
+            raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
+        if not _sites_write_allowed_from(request):
+            raise web.HTTPForbidden(text="Account setup requires HTTPS or a loopback connection")
+        if user_auth.has_users():
+            raise web.HTTPConflict(text="An admin account already exists; sign in instead")
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            raise web.HTTPTooManyRequests(
+                text="Too many sign-in attempts",
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        expected = ((config.web.admin_token if config else "") or "").strip()
+        if expected:
+            supplied = str(payload.get("admin_token") or request.headers.get("x-token") or "").strip()
+            if not supplied or not hmac.compare_digest(
+                supplied.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+            ):
+                sites_token_limiter.record_failure(request.remote)
+                raise web.HTTPUnauthorized(text="Enter the server admin token once to create the first user")
+        try:
+            user = user_auth.create_user(str(payload.get("username") or ""), str(payload.get("password") or ""))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        sites_token_limiter.record_success(request.remote)
+        session_token = user_auth.create_session(user.id)
+        resp = web.json_response(
+            {"ok": True, "user": {"username": user.username, "role": user.role}},
+            headers={"Cache-Control": "no-store"},
+        )
+        _set_session_cookie(resp, request, session_token)
+        LOG.info("Created initial dashboard admin account %r", user.username)
+        return resp
+
+    async def api_auth_login(request: web.Request) -> web.Response:
+        if user_auth is None:
+            raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
+        if not _sites_write_allowed_from(request):
+            raise web.HTTPForbidden(text="Sign-in requires HTTPS or a loopback connection")
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            raise web.HTTPTooManyRequests(
+                text="Too many sign-in attempts",
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        user = user_auth.authenticate(str(payload.get("username") or ""), str(payload.get("password") or ""))
+        if user is None:
+            sites_token_limiter.record_failure(request.remote)
+            raise web.HTTPUnauthorized(text="Incorrect username or password")
+        sites_token_limiter.record_success(request.remote)
+        session_token = user_auth.create_session(user.id)
+        resp = web.json_response(
+            {"ok": True, "user": {"username": user.username, "role": user.role}},
+            headers={"Cache-Control": "no-store"},
+        )
+        _set_session_cookie(resp, request, session_token)
+        return resp
+
+    async def api_auth_logout(request: web.Request) -> web.Response:
+        if user_auth is not None:
+            cookie = request.cookies.get(SESSION_COOKIE)
+            if cookie:
+                user_auth.revoke_session(cookie)
+        resp = web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+        _clear_session_cookie(resp, request)
+        return resp
+
+    async def api_auth_users(request: web.Request) -> web.Response:
+        await authorize_admin(request)
+        if user_auth is None:
+            raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
+        return web.json_response({"users": user_auth.list_users()}, headers={"Cache-Control": "no-store"})
+
+    async def api_auth_users_write(request: web.Request) -> web.Response:
+        await authorize_admin(request)
+        if user_auth is None:
+            raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        action = str(payload.get("action") or "create").strip().lower()
+        username = str(payload.get("username") or "")
+        password = str(payload.get("password") or "")
+        try:
+            if action == "passwd":
+                cookie = request.cookies.get(SESSION_COOKIE)
+                keep_hash = _hash_token(cookie) if cookie else None
+                user_auth.set_password(username, password, keep_token_hash=keep_hash)
+            elif action == "create":
+                user_auth.create_user(username, password)
+            else:
+                raise ValueError(f"Unknown user action {action!r}")
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        return web.json_response({"ok": True, "users": user_auth.list_users()}, headers={"Cache-Control": "no-store"})
+
+    async def api_auth_user_delete(request: web.Request) -> web.Response:
+        await authorize_admin(request)
+        if user_auth is None:
+            raise web.HTTPServiceUnavailable(text="User authentication is unavailable")
+        username = request.match_info.get("username", "")
+        try:
+            user_auth.delete_user(username)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        return web.json_response({"ok": True, "users": user_auth.list_users()}, headers={"Cache-Control": "no-store"})
+
     if config is not None:
         register_settings_routes(app, config, authorize_admin, restart)
+    app.router.add_get("/api/auth/me", api_auth_me)
+    app.router.add_post("/api/auth/setup", api_auth_setup)
+    app.router.add_post("/api/auth/login", api_auth_login)
+    app.router.add_post("/api/auth/logout", api_auth_logout)
+    app.router.add_get("/api/auth/users", api_auth_users)
+    app.router.add_post("/api/auth/users", api_auth_users_write)
+    app.router.add_delete("/api/auth/users/{username}", api_auth_user_delete)
     app.router.add_get("/", index)
     app.router.add_get("/api/sites", api_sites)
     app.router.add_put("/api/sites", api_sites_write)

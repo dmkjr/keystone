@@ -108,9 +108,15 @@ export default function App() {
             : settings ? (
               <Settings
                 page={settings.page}
-                writable={Boolean(status.sitesWritable)}
+                writable={Boolean(status.sitesWritable) || data.hasUsers}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
+                authenticated={data.authenticated}
+                authUser={data.authUser}
+                hasUsers={data.hasUsers}
+                tokenConfigured={data.tokenConfigured}
+                onSignedIn={data.refreshAuth}
+                onLogout={data.logout}
                 cameras={[...cameras, ...(seen ?? [])]}
                 now={now}
                 onSaved={data.refresh}
@@ -119,6 +125,10 @@ export default function App() {
                 enabled={Boolean(status.training?.enabled)}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
+                authenticated={data.authenticated}
+                hasUsers={data.hasUsers}
+                tokenConfigured={data.tokenConfigured}
+                onSignedIn={data.refreshAuth}
                 route={route}
                 cameraName={cameraName}
               />}

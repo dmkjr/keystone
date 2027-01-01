@@ -5,18 +5,22 @@ export class RequestError extends Error {
     this.status = status
   }
 
-  /** The token is missing, wrong or not allowed from here. */
+  /** The session or token is missing, wrong or not allowed from here. */
   get denied() {
     return [401, 403, 429].includes(this.status)
   }
 }
 
-/** Calls an endpoint that needs the admin token. */
+/** Calls an endpoint that requires an admin session cookie or x-token. */
 export async function adminRequest<T>(token: string, path: string, body?: object | File, method = body ? "POST" : "GET"): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (token) headers["x-token"] = token
+  if (body && !(body instanceof File)) headers["content-type"] = "application/json"
   const response = await fetch(path, {
     method,
     cache: "no-store",
-    headers: { "x-token": token, ...(body && !(body instanceof File) ? { "content-type": "application/json" } : {}) },
+    credentials: "same-origin",
+    headers,
     body: body instanceof File ? body : body && JSON.stringify(body),
   })
   if (response.ok) return (await response.json()) as T

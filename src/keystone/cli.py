@@ -733,6 +733,52 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+
+def _cmd_users(args: argparse.Namespace) -> int:
+    import getpass
+
+    from .user_auth import AuthStore
+
+    cfg = _load_cli_config(args.config)
+    store = AuthStore(cfg.state_dir)
+    cmd = args.users_cmd
+    if cmd == "list":
+        users = store.list_users()
+        if not users:
+            print("No dashboard users configured.")
+            return 0
+        for u in users:
+            print(f"{u["username"]}\t{u["role"]}")
+        return 0
+    if cmd in {"add", "passwd"}:
+        pw = args.password or getpass.getpass("Password: ")
+        if not args.password:
+            confirm = getpass.getpass("Confirm password: ")
+            if pw != confirm:
+                print("Passwords do not match.", file=sys.stderr)
+                return 1
+        try:
+            if cmd == "add":
+                user = store.create_user(args.username, pw)
+                print(f"Created user {user.username} ({user.role}).")
+            else:
+                store.set_password(args.username, pw)
+                print(f"Updated password for {args.username}.")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "delete":
+        try:
+            store.delete_user(args.username)
+            print(f"Deleted user {args.username}.")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_SLUG,
@@ -782,6 +828,19 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--ollama", default="http://127.0.0.1:11434", help="Ollama base URL")
     p_init.add_argument("--model", default="qwen3.5:9b", help="Vision model name")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing file")
+
+    p_users = sub.add_parser("users", help="Manage Keystone dashboard user accounts")
+    users_sub = p_users.add_subparsers(dest="users_cmd", required=True)
+    p_ulist = users_sub.add_parser("list", help="List dashboard users")
+    p_ulist.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    for uname, uhelp in (("add", "Create a dashboard user"), ("passwd", "Change a user password")):
+        up = users_sub.add_parser(uname, help=uhelp)
+        up.add_argument("username", help="Username")
+        up.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+        up.add_argument("--password", default="", help="Password (prompts securely if omitted)")
+    p_udel = users_sub.add_parser("delete", help="Delete a dashboard user")
+    p_udel.add_argument("username", help="Username")
+    p_udel.add_argument("-c", "--config", default=None, help="Path to YAML config file")
 
     p_faces = sub.add_parser("faces", help="Inspect the known-faces gallery and test recognition")
     faces_sub = p_faces.add_subparsers(dest="faces_cmd", required=True)
@@ -849,6 +908,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_announce(args)
     if args.subcommand == "faces":
         return _cmd_faces(args)
+    if args.subcommand == "users":
+        return _cmd_users(args)
     if args.subcommand == "run":
         cfg = _load_cli_config(args.config, report_env=True)
         if asyncio.run(_run_daemon(cfg)):

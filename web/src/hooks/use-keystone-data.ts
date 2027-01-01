@@ -42,6 +42,12 @@ export interface KeystoneData {
   /** Site-admin token from web.admin_token; empty means site writes are off. */
   adminToken: string
   setAdminToken: (token: string) => void
+  authUser: { username: string; role: string } | null
+  hasUsers: boolean
+  tokenConfigured: boolean
+  authenticated: boolean
+  refreshAuth: () => void
+  logout: () => Promise<void>
 }
 
 function readSeed(): InitialPayload {
@@ -141,6 +147,10 @@ export function useKeystoneData(): KeystoneData {
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
   const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
+  const [authUser, setAuthUser] = useState<{ username: string; role: string } | null>(null)
+  const [hasUsers, setHasUsers] = useState<boolean>(false)
+  const [tokenConfigured, setTokenConfigured] = useState<boolean>(false)
+  const [authRevision, setAuthRevision] = useState<number>(0)
   const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
@@ -265,13 +275,52 @@ export function useKeystoneData(): KeystoneData {
   // The full site view (console hosts, IPs, adoption CIDRs) is gated exactly like
   // a write, so it is only fetched once an admin token is present.
   useEffect(() => {
-    if (!pollable || !adminToken) return
+    if (!pollable) return
+    let cancelled = false
+    const headers: Record<string, string> = {}
+    if (adminToken) headers["x-token"] = adminToken
+    fetch("api/auth/me", { cache: "no-store", credentials: "same-origin", headers })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { user?: { username: string; role: string } | null; hasUsers?: boolean; tokenConfigured?: boolean } | null) => {
+        if (cancelled || !body) return
+        setAuthUser(body.user ?? null)
+        setHasUsers(Boolean(body.hasUsers))
+        setTokenConfigured(Boolean(body.tokenConfigured))
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [pollable, adminToken, authRevision])
+
+  const refreshAuth = useCallback(() => {
+    setAuthRevision((n) => n + 1)
+    setSiteRevision((n) => n + 1)
+  }, [])
+
+  const logout = useCallback(async () => {
+    try {
+      await fetch("api/auth/logout", { method: "POST", cache: "no-store", credentials: "same-origin" })
+    } finally {
+      setAuthUser(null)
+      setAdminToken("")
+      setSiteDetails([])
+      setSitesAuthorized(false)
+      setAuthRevision((n) => n + 1)
+    }
+  }, [setAdminToken])
+
+  const authenticated = Boolean(authUser) || Boolean(adminToken)
+
+  useEffect(() => {
+    if (!pollable || !authenticated) return
     let cancelled = false
     const load = async () => {
       try {
+        const headers: Record<string, string> = {}
+        if (adminToken) headers["x-token"] = adminToken
         const res = await fetch("api/sites", {
           cache: "no-store",
-          headers: { "x-token": adminToken },
+          credentials: "same-origin",
+          headers,
         })
         if (!res.ok) return
         const body = (await res.json()) as { sites?: Site[]; authorized?: boolean }
@@ -287,14 +336,17 @@ export function useKeystoneData(): KeystoneData {
       window.clearTimeout(timer)
       cancelled = true
     }
-  }, [pollable, adminToken, siteRevision])
+  }, [pollable, adminToken, authenticated, siteRevision])
 
   const saveSite = useCallback(
     async (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => {
+      const headers: Record<string, string> = { "content-type": "application/json" }
+      if (adminToken) headers["x-token"] = adminToken
       const response = await fetch("api/sites", {
         method: "PUT",
         cache: "no-store",
-        headers: { "content-type": "application/json", "x-token": adminToken },
+        credentials: "same-origin",
+        headers,
         body: JSON.stringify({ sites: { [id]: patch }, operation }),
       })
       if (!response.ok) throw new Error(await response.text() || "Site update failed")
@@ -324,5 +376,11 @@ export function useKeystoneData(): KeystoneData {
     sitesAuthorized,
     adminToken,
     setAdminToken,
+    authUser,
+    hasUsers,
+    tokenConfigured,
+    authenticated,
+    refreshAuth,
+    logout,
   }
 }

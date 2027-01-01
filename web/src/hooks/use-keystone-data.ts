@@ -45,6 +45,7 @@ export interface KeystoneData {
   authUser: { username: string; role: string } | null
   hasUsers: boolean
   canBootstrap: boolean
+  transportAllowed: boolean
   tokenConfigured: boolean
   authStatus: "loading" | "ready" | "error"
   authenticated: boolean
@@ -153,6 +154,7 @@ export function useKeystoneData(): KeystoneData {
   const [serverAuthenticated, setServerAuthenticated] = useState<boolean>(false)
   const [hasUsers, setHasUsers] = useState<boolean>(true)
   const [canBootstrap, setCanBootstrap] = useState<boolean>(false)
+  const [transportAllowed, setTransportAllowed] = useState<boolean>(false)
   const [tokenConfigured, setTokenConfigured] = useState<boolean>(false)
   const [authStatus, setAuthStatus] = useState<"loading" | "ready" | "error">("loading")
   const [authRevision, setAuthRevision] = useState<number>(0)
@@ -292,6 +294,7 @@ export function useKeystoneData(): KeystoneData {
           user?: { username: string; role: string } | null
           hasUsers?: boolean
           canBootstrap?: boolean
+          transportAllowed?: boolean
           tokenConfigured?: boolean
         }
       })
@@ -302,6 +305,7 @@ export function useKeystoneData(): KeystoneData {
         setServerAuthenticated(Boolean(body.authenticated))
         setHasUsers(Boolean(body.hasUsers))
         setCanBootstrap(Boolean(body.canBootstrap))
+        setTransportAllowed(Boolean(body.transportAllowed))
         setTokenConfigured(Boolean(body.tokenConfigured))
         if (nextUser && adminToken) setAdminToken("")
         setAuthStatus("ready")
@@ -402,6 +406,7 @@ export function useKeystoneData(): KeystoneData {
     authUser,
     hasUsers,
     canBootstrap,
+    transportAllowed,
     tokenConfigured,
     authStatus,
     authenticated,

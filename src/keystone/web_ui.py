@@ -725,31 +725,20 @@ def create_status_app(
     def _clear_session_cookie(resp: web.StreamResponse, request: web.Request) -> None:
         resp.del_cookie(SESSION_COOKIE, path="/")
 
-    def _is_direct_loopback(request: web.Request) -> bool:
-        if any(
-            request.headers.get(h)
-            for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Via", "X-Forwarded-Proto", "X-Forwarded-Host")
-        ):
-            return False
-        return normalize_ip(request.remote or "") in {"127.0.0.1", "::1"}
-
     async def api_auth_me(request: web.Request) -> web.Response:
         user = _session_user(request)
         token_ok = bool(request.headers.get("x-token")) and await _sites_token_ok(request)
         has_users = user_auth.has_users() if user_auth is not None else False
         token_configured = bool(config and config.web.admin_token)
-        can_bootstrap = (
-            (user_auth is not None)
-            and (not has_users)
-            and _sites_write_allowed_from(request)
-            and (token_configured or _is_direct_loopback(request))
-        )
+        transport_allowed = _sites_write_allowed_from(request)
+        can_bootstrap = (user_auth is not None) and (not has_users) and transport_allowed and token_configured
         return web.json_response(
             {
                 "authenticated": (user is not None) or token_ok,
                 "user": {"username": user.username, "role": user.role} if user is not None else None,
                 "hasUsers": has_users,
                 "tokenConfigured": token_configured,
+                "transportAllowed": transport_allowed,
                 "canBootstrap": can_bootstrap,
             },
             headers={"Cache-Control": "no-store"},
@@ -761,9 +750,9 @@ def create_status_app(
         if not _sites_write_allowed_from(request):
             raise web.HTTPForbidden(text="Account setup requires HTTPS or a loopback connection")
         expected = ((config.web.admin_token if config else "") or "").strip()
-        if not expected and not _is_direct_loopback(request):
+        if not expected:
             raise web.HTTPForbidden(
-                text="Without web.admin_token, initial account setup is only allowed from loopback (127.0.0.1 / ::1)"
+                text="Initial web setup requires web.admin_token; otherwise run 'keystone users add' on the server"
             )
         blocked = sites_token_limiter.check_blocked(request.remote)
         if blocked:

@@ -118,6 +118,9 @@ class AuthStore:
             conn.close()
 
     def _init_db(self) -> None:
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(self.path, 0o600)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -145,10 +148,7 @@ class AuthStore:
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+
 
     def has_users(self) -> bool:
         with self._connect() as conn:
@@ -167,7 +167,9 @@ class AuthStore:
         clean_user = validate_username(username)
         pw_hash = hash_password(password)
         now = int(time.time())
-        clean_role = "admin" if role not in {"admin"} else role
+        if role != "admin":
+            raise ValueError(f"Unsupported role {role!r}.")
+        clean_role = role
         conn = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -196,7 +198,9 @@ class AuthStore:
         clean_user = validate_username(username)
         pw_hash = hash_password(password)
         now = int(time.time())
-        clean_role = "admin" if role not in {"admin"} else role
+        if role != "admin":
+            raise ValueError(f"Unsupported role {role!r}.")
+        clean_role = role
         try:
             with self._connect() as conn:
                 cur = conn.execute(

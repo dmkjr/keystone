@@ -10,6 +10,7 @@ export function SignIn({
   onToken,
   hasUsers = true,
   canBootstrap = false,
+  transportAllowed = true,
   tokenConfigured = false,
   authStatus = "ready",
   onRetryAuth,
@@ -21,6 +22,7 @@ export function SignIn({
   onToken: (token: string) => void
   hasUsers?: boolean
   canBootstrap?: boolean
+  transportAllowed?: boolean
   tokenConfigured?: boolean
   authStatus?: "loading" | "ready" | "error"
   onRetryAuth?: () => void
@@ -73,6 +75,17 @@ export function SignIn({
     } finally {
       setBusy(false)
     }
+  }
+
+  if (authStatus === "ready" && !transportAllowed) {
+    return (
+      <div className="mx-auto mt-10 max-w-sm space-y-2 rounded-xl border bg-card p-5">
+        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
+        <p role="alert" className="text-sm text-destructive">
+          Sign-in requires HTTPS (web.use_tls: true) or a local loopback connection so credentials are never sent in plaintext.
+        </p>
+      </div>
+    )
   }
 
   if (mode === "token") {

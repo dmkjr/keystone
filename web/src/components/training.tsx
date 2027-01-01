@@ -122,13 +122,14 @@ function Rail({ ctx, route }: { ctx: TrainingContext; route: TrainingRoute }) {
   )
 }
 
-export function Training({ enabled, token, onToken, authenticated, hasUsers, canBootstrap, tokenConfigured, authStatus, onSignedIn, route, cameraName }: {
+export function Training({ enabled, token, onToken, authenticated, hasUsers, canBootstrap, transportAllowed, tokenConfigured, authStatus, onSignedIn, route, cameraName }: {
   enabled: boolean
   token: string
   onToken: (token: string) => void
   authenticated: boolean
   hasUsers: boolean
   canBootstrap: boolean
+  transportAllowed: boolean
   tokenConfigured: boolean
   authStatus: "loading" | "ready" | "error"
   onSignedIn: () => void
@@ -209,6 +210,7 @@ export function Training({ enabled, token, onToken, authenticated, hasUsers, can
         rejected={denied}
         hasUsers={hasUsers}
         canBootstrap={canBootstrap}
+        transportAllowed={transportAllowed}
         tokenConfigured={tokenConfigured}
         authStatus={authStatus}
         onRetryAuth={onSignedIn}

@@ -109,13 +109,14 @@ export default function App() {
               <Settings
                 key={data.authUser?.username ?? (data.adminToken ? "token" : "anon")}
                 page={settings.page}
-                writable={Boolean(status.sitesWritable) || data.hasUsers || data.canBootstrap}
+                writable={data.transportAllowed && (Boolean(status.sitesWritable) || data.hasUsers)}
                 token={data.adminToken}
                 onToken={data.setAdminToken}
                 authenticated={data.authenticated}
                 authUser={data.authUser}
                 hasUsers={data.hasUsers}
                 canBootstrap={data.canBootstrap}
+                transportAllowed={data.transportAllowed}
                 tokenConfigured={data.tokenConfigured}
                 authStatus={data.authStatus}
                 onSignedIn={data.refreshAuth}
@@ -131,6 +132,7 @@ export default function App() {
                 authenticated={data.authenticated}
                 hasUsers={data.hasUsers}
                 canBootstrap={data.canBootstrap}
+                transportAllowed={data.transportAllowed}
                 tokenConfigured={data.tokenConfigured}
                 authStatus={data.authStatus}
                 onSignedIn={data.refreshAuth}

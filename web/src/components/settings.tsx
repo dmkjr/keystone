@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react"
+import { useRef, useCallback, useEffect, useState, type ReactNode } from "react"
 import { cn } from "cn"
 
 import { SignIn } from "@/components/sign-in"
@@ -188,20 +188,37 @@ function AccountUsersPanel({
   onLogout: () => Promise<void>
 }) {
   const [users, setUsers] = useState<ManagedUser[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [newUser, setNewUser] = useState("")
   const [newPass, setNewPass] = useState("")
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
+  const epochRef = useRef(0)
+
+  const loadUsers = useCallback(() => {
+    const reqEpoch = ++epochRef.current
+    adminRequest<{ users: ManagedUser[] }>(token, "api/auth/users")
+      .then((res) => {
+        if (epochRef.current === reqEpoch) {
+          setLoadError(null)
+          setUsers(res.users ?? [])
+        }
+      })
+      .catch((err: unknown) => {
+        if (epochRef.current === reqEpoch) {
+          setLoadError(err instanceof Error ? err.message : "Could not load dashboard accounts.")
+        }
+      })
+  }, [token])
 
   useEffect(() => {
-    adminRequest<{ users: ManagedUser[] }>(token, "api/auth/users")
-      .then((res) => setUsers(res.users ?? []))
-      .catch(() => {})
-  }, [token])
+    loadUsers()
+  }, [loadUsers])
 
   async function addUser(event: React.FormEvent) {
     event.preventDefault()
     if (!newUser.trim() || !newPass) return
+    const reqEpoch = ++epochRef.current
     setBusy(true)
     setMsg(null)
     try {
@@ -210,7 +227,8 @@ function AccountUsersPanel({
         username: newUser.trim(),
         password: newPass,
       })
-      setUsers(res.users ?? [])
+      if (epochRef.current === reqEpoch) setUsers(res.users ?? [])
+      setLoadError(null)
       setNewUser("")
       setNewPass("")
       setMsg("Account created.")
@@ -222,6 +240,7 @@ function AccountUsersPanel({
   }
 
   async function removeUser(username: string) {
+    const reqEpoch = ++epochRef.current
     setBusy(true)
     setMsg(null)
     try {
@@ -231,7 +250,8 @@ function AccountUsersPanel({
         undefined,
         "DELETE",
       )
-      setUsers(res.users ?? [])
+      if (epochRef.current === reqEpoch) setUsers(res.users ?? [])
+      setLoadError(null)
       setMsg(`Removed ${username}.`)
     } catch (err) {
       setMsg(err instanceof Error ? err.message : "Could not remove account.")
@@ -264,6 +284,12 @@ function AccountUsersPanel({
           Sign out
         </Button>
       </div>
+      {loadError && (
+        <div className="flex items-center justify-between gap-2 text-xs text-destructive" role="alert">
+          <span>{loadError}</span>
+          <Button size="xs" variant="outline" onClick={loadUsers}>Retry</Button>
+        </div>
+      )}
       {users.length > 0 && (
         <ul className="divide-y rounded-lg border text-sm">
           {users.map((u) => (
@@ -307,6 +333,7 @@ export function Settings({
   authUser,
   hasUsers,
   canBootstrap,
+  transportAllowed,
   tokenConfigured,
   authStatus,
   onSignedIn,
@@ -324,6 +351,7 @@ export function Settings({
   authUser: { username: string; role: string } | null
   hasUsers: boolean
   canBootstrap: boolean
+  transportAllowed: boolean
   tokenConfigured: boolean
   authStatus: "loading" | "ready" | "error"
   onSignedIn: () => void
@@ -410,6 +438,7 @@ export function Settings({
         rejected={denied}
         hasUsers={hasUsers}
         canBootstrap={canBootstrap}
+        transportAllowed={transportAllowed}
         tokenConfigured={tokenConfigured}
         authStatus={authStatus}
         onRetryAuth={onSignedIn}

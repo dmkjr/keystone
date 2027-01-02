@@ -15,6 +15,8 @@ from .training import MIN_PHOTOS, Trainer
 from .training_model import MIN_MOMENTS
 from .training_store import MAX_CLASSES
 
+SceneProvider = Callable[[str, str, int], Awaitable[bytes | None]]
+
 LOG = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 _MAX_SELECTION = 500
@@ -37,7 +39,7 @@ def _with_images(photos: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def register_training_routes(
     app: web.Application, trainer: Trainer, authorize: Callable[[web.Request], Awaitable[None]],
-    sites: Callable[[], list[str]],
+    sites: Callable[[], list[str]], scene_provider: SceneProvider | None = None,
 ) -> None:
     store = trainer.store
 
@@ -80,6 +82,14 @@ def register_training_routes(
         else:
             page = await asyncio.to_thread(trainer.face_page, like, offset)
         return page | {"photos": _with_images(page["photos"])}
+
+    async def get_scene(request: web.Request) -> Any:
+        q = request.query
+        source = await asyncio.to_thread(store.scene_source, q["id"], q.get("model", ""), "learned" in q)
+        if not source or not scene_provider or (source[0] and source[0] not in sites()):
+            return {"scene": None}
+        frame = await scene_provider(*source)
+        return {"scene": "data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii") if frame else None}
 
     async def get_matches(request: web.Request) -> Any:
         after = max(0, int(request.query.get("after", "0")))
@@ -176,6 +186,7 @@ def register_training_routes(
     app.cleanup_ctx.append(upkeep)
     app.router.add_get("/api/training", guarded(get_overview))
     app.router.add_post("/api/training", guarded(change))
+    app.router.add_get("/api/training/scene", guarded(get_scene))
     app.router.add_get("/api/training/matches", guarded(get_matches))
     app.router.add_get("/api/training/photos", guarded(get_photos))
     app.router.add_post("/api/training/photos", guarded(upload))

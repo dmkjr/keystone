@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
-import { Check, ImageOff } from "lucide-react"
+import { Check, Expand, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react"
+import { Dialog } from "radix-ui"
 import { cn } from "cn"
 
 import { Button } from "@/components/ui/button"
@@ -61,7 +62,11 @@ export function usePhotos(token: string, query: string, onError: (message: strin
     })
     anchor.current = id
   }
+  const scene = useCallback((id: string) => trainingRequest<{ scene: string | null }>(
+    token, `/scene?${query}&id=${encodeURIComponent(id)}`,
+  ), [token, query])
   return {
+    scene,
     photos,
     total: photos ? state!.total : 0,
     loading,
@@ -92,6 +97,66 @@ export function usePhotos(token: string, query: string, onError: (message: strin
 }
 export type PhotoQueue = ReturnType<typeof usePhotos>
 
+function PhotoPreview({ photo, scene, where, when }: {
+  photo: Photo; scene: PhotoQueue["scene"]; where: string; when: string
+}) {
+  const [frame, setFrame] = useState<string | null>()
+  const [crop, setCrop] = useState(false)
+  const [zoom, setZoom] = useState(false)
+  const viewport = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const view = viewport.current
+    if (view && zoom) view.scrollTo((view.scrollWidth - view.clientWidth) / 2, (view.scrollHeight - view.clientHeight) / 2)
+  }, [zoom])
+  useEffect(() => {
+    if (!photo.camera) return
+    let active = true
+    scene(photo.id).then(
+      (result) => { if (active) setFrame(result.scene) },
+      () => { if (active) setFrame(null) },
+    )
+    return () => { active = false }
+  }, [photo.camera, photo.id, scene])
+  const wide = frame && !crop
+  return (
+    <Dialog.Portal>
+      <Dialog.Overlay className="fixed inset-0 z-50 bg-black/75" />
+      <Dialog.Content onKeyDown={(event) => event.stopPropagation()} className="fixed top-1/2 left-1/2 z-50 flex h-[90dvh] w-[96vw] max-w-6xl -translate-1/2 flex-col overflow-hidden rounded-xl border bg-card shadow-xl">
+        <div className="flex items-center gap-2 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <Dialog.Title className="truncate font-medium">{where}</Dialog.Title>
+            <Dialog.Description className="text-xs text-muted-foreground">{when}</Dialog.Description>
+          </div>
+          <Button variant="outline" size="icon" aria-label={zoom ? "Fit photo" : "Zoom in"} onClick={() => { if (!frame) setCrop(true); setZoom(!zoom) }}>
+            {zoom ? <ZoomOut /> : <ZoomIn />}
+          </Button>
+          <Dialog.Close asChild>
+            <Button variant="outline" size="icon" aria-label="Close preview"><X /></Button>
+          </Dialog.Close>
+        </div>
+        <div ref={viewport} key={wide ? "scene" : "crop"} className="min-h-0 flex-1 overflow-auto bg-black">
+          <img src={wide ? frame : photo.photo} alt={wide ? "Full camera scene" : "Training photo"}
+            className={zoom ? "h-[200%] w-[200%] max-w-none object-contain" : "size-full object-contain"} />
+        </div>
+        <div className="flex min-h-14 items-center justify-center gap-2 px-3 py-2 text-center text-sm">
+          {frame ? (
+            <>
+              <Button size="sm" variant={crop ? "outline" : "default"} aria-pressed={!crop}
+                onClick={() => { setCrop(false); setZoom(false) }}>Full scene</Button>
+              <Button size="sm" variant={crop ? "default" : "outline"} aria-pressed={crop}
+                onClick={() => { setCrop(true); setZoom(false) }}>Training photo</Button>
+            </>
+          ) : (
+            <span role="status" className="text-muted-foreground">
+              {!photo.camera ? "Uploaded photo" : frame === undefined ? "Loading full scene…" : "Full scene unavailable. Showing the saved photo."}
+            </span>
+          )}
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  )
+}
+
 export function PhotoGrid({ queue, caption, cameraName, empty, narrow }: {
   queue: PhotoQueue
   caption: (photo: Photo) => ReactNode
@@ -101,6 +166,7 @@ export function PhotoGrid({ queue, caption, cameraName, empty, narrow }: {
   narrow?: boolean
 }) {
   const { photos } = queue
+  const [preview, setPreview] = useState<string | null>(null)
   const columns = cn("grid grid-cols-2 gap-3 sm:grid-cols-3", narrow ? "xl:grid-cols-4" : "lg:grid-cols-5")
   if (!photos) {
     return (
@@ -118,7 +184,7 @@ export function PhotoGrid({ queue, caption, cameraName, empty, narrow }: {
           const when = fmtShortDateTime(photo.captured)
           const where = photo.camera ? cameraName(photo.camera) : "Uploaded"
           return (
-            <li key={photo.id}>
+            <li key={photo.id} className="relative">
               <button
                 type="button"
                 aria-pressed={on}
@@ -151,6 +217,15 @@ export function PhotoGrid({ queue, caption, cameraName, empty, narrow }: {
                   </span>
                 </span>
               </button>
+              <Dialog.Root open={preview === photo.id} onOpenChange={(open) => setPreview(open ? photo.id : null)}>
+                <Dialog.Trigger asChild>
+                  <button type="button" title="Enlarge photo" aria-label={`Enlarge photo from ${where}, ${when}`}
+                    className="absolute top-2 left-2 grid size-8 place-items-center rounded-full bg-black/65 text-white hover:bg-black/90 focus-visible:ring-2 focus-visible:ring-ring">
+                    <Expand className="size-4" />
+                  </button>
+                </Dialog.Trigger>
+                {preview === photo.id && <PhotoPreview photo={photo} scene={queue.scene} where={where} when={when} />}
+              </Dialog.Root>
             </li>
           )
         })}

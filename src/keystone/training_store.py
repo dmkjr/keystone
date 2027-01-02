@@ -151,6 +151,24 @@ class TrainingStore:
                 (int(time.time()) - self.sample_days * 86400, self.sample_limit),
             ).rowcount
 
+    def scene_source(self, key: str, model: str, learned: bool) -> tuple[str, str, int] | None:
+        """Resolve media coordinates from the same scope as the selected review queue."""
+        with self.transaction() as db:
+            if learned:
+                row = db.execute("SELECT '' AS site,camera,captured FROM learned WHERE file=?", (key,)).fetchone()
+            else:
+                site, kind = "", "face"
+                if model:
+                    owner = self._model(db, model)
+                    site, kind = owner["site"], owner["kind"]
+                row = db.execute(
+                    "SELECT site,camera,captured FROM samples WHERE id=? AND site=? AND kind=? AND dismissed=0",
+                    (key, site, kind),
+                ).fetchone()
+            if not row or not row["camera"] or row["captured"] <= 0:
+                return None
+            return row["site"], row["camera"], row["captured"]
+
     def sample_rows(self, ids: Sequence[str]) -> list[sqlite3.Row]:
         marks = ",".join("?" * len(ids))
         with self.transaction() as db:

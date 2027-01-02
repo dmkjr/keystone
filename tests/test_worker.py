@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from PIL import Image
 
-from keystone.config import Config
+from keystone.config import Config, SiteConfig
 from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
@@ -71,6 +71,22 @@ def worker(tmp_path, request):
     service._fetch_bytes = AsyncMock(return_value=b"media")
     service._extract_frame = AsyncMock(return_value=b"frame")
     return service
+
+
+async def test_training_scene_uses_scoped_silent_export_and_restores_site(worker):
+    worker.config.sites["yard"] = SiteConfig(id="yard", controller_host="yard.example.org")
+    assert await worker.training_scene("yard", "cam&start=1", 5000) == b"frame"
+    url = urlsplit(worker._fetch_bytes.await_args.args[0])
+    assert url.hostname == "yard.example.org"
+    assert parse_qs(url.query) == {
+        "camera": ["cam&start=1"], "start": ["4000"], "end": ["6000"],
+        "mute": ["true"], "format": ["mp4"], "createEvent": ["false"],
+    }
+    assert await worker.training_scene("unknown", "cam", 5000) is None
+    worker._fetch_bytes.assert_awaited_once()
+    worker._fetch_bytes.side_effect = MediaFetchError("/export", 404)
+    assert await worker.training_scene("yard", "cam", 5000) is None
+    assert urlsplit(worker.media_origin).hostname == "controller.local"
 
 
 async def execute(worker, command, payload):

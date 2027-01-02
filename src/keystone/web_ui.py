@@ -56,7 +56,7 @@ from .metrics import render_metrics
 from .peer_networks import parse_peer_network
 from .settings_api import register_settings_routes
 from .training import Trainer
-from .training_api import register_training_routes
+from .training_api import SceneProvider, register_training_routes
 from .user_auth import (
     SESSION_COOKIE,
     SESSION_TTL_SECONDS,
@@ -346,6 +346,7 @@ def create_status_app(
     event_clips: EventClips | None = None,
     animal_shadow: AnimalShadow | None = None,
     trainer: Trainer | None = None,
+    training_scene: SceneProvider | None = None,
     restart: Callable[[], None] | None = None,
     allowed_clients: Iterable[str] = (),
     perception: PerceptionService | None = None,
@@ -709,7 +710,7 @@ def create_status_app(
         _animal_routes(app, animal_shadow)
     if trainer is not None:
         register_training_routes(
-            app, trainer, authorize_admin, lambda: sorted(config.sites) if config else [],
+            app, trainer, authorize_admin, lambda: sorted(config.sites) if config else [], training_scene,
         )
     def _set_session_cookie(resp: web.StreamResponse, request: web.Request, token: str) -> None:
         resp.set_cookie(

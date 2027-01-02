@@ -642,6 +642,7 @@ class KeystoneRuntime:
                 ffmpeg=self.config.ffmpeg_path,
                 animal_shadow=self.worker.animal_reid if self.worker else None,
                 trainer=self.trainer,
+                training_scene=self.worker.training_scene if self.worker else None,
                 restart=self._restart,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,

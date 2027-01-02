@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.33
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.33)
+
+Open a training photo to zoom in or see the full camera scene without changing your selection. <!-- refs: e0f4690 -->
+
+### Features
+
+- The saved crop stays available if Protect cannot retrieve the recording. [`e0f4690`](https://github.com/seeARMS/keystone/commit/e0f4690e6b3fee332252a359e26671df1df1bdab)
+
 ## 0.1.32
 
 2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.32)

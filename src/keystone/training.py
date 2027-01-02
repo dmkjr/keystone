@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .config import Config
 from .embedder import Embedder
@@ -26,10 +26,12 @@ from .face import (
     LEARNED_REFERENCE,
     SURE_MARGIN,
     DetectedFace,
+    FaceAnalyzer,
     FaceMatch,
     FaceRecognizer,
     accepted_margin,
     is_learned,
+    load_image,
 )
 from .training_model import MIN_MOMENTS, Classifier, fit, held_out, report, unit
 from .training_store import KINDS, TrainingStore, clean_name, moment, pack, unpack
@@ -137,6 +139,21 @@ def _read_upload(raw: bytes, side: int) -> bytes:
         raise ValueError("Use a JPEG, PNG or WebP photo") from exc
 
 
+def _pending_embedding(analyzer: FaceAnalyzer, photo: bytes) -> np.ndarray | None:
+    """Recover one quality face from a saved camera crop without guessing between subjects."""
+    image = load_image(photo)
+    # A tight crop can fill the detector input. Retry at smaller scales and modest rotations.
+    rotations = (-15, 15, -30, 30, -45, 45)
+    for border, angles in ((0, ()), (0, rotations), (image.width // 2, rotations), (image.width, rotations)):
+        frame = ImageOps.expand(image, border, (127, 127, 127)) if border else image
+        detections = analyzer.detect_and_embed(frame, rotations=angles)
+        if len(detections) > 1:
+            return None
+        if detections and detections[0].quality_ok:
+            return detections[0].embedding
+    return None
+
+
 def _by_person(matches: Sequence[FaceMatch]) -> list[dict[str, Any]]:
     """The best look at each person named in an event, and how many frames agreed."""
     people: dict[str, list[FaceMatch]] = {}
@@ -171,6 +188,8 @@ class Trainer:
         self._train_lock = threading.Lock()
         self._pending: deque[tuple[str, str, str, list[Observation], dict[int, dict], list[DetectedFace], list[dict]]] = deque()
         self._task: asyncio.Task[None] | None = None
+        self._refresh: asyncio.Task[None] | None = None
+        self._closing = False
         self._recent: deque[tuple[str, str, str, float, np.ndarray]] = deque(maxlen=256)
         self._named: OrderedDict[tuple[str, str, str], list[Named]] = OrderedDict()
 
@@ -238,6 +257,9 @@ class Trainer:
         return self._named.get((site or "", camera, event), [])
 
     async def close(self) -> None:
+        self._closing = True
+        if self._refresh is not None:
+            await self._refresh
         if self._task is not None:
             await self._task
 
@@ -599,6 +621,50 @@ class Trainer:
                 "status": entries.get(f"{folder.name}/{path.name}", "pending"),
             })
         return found
+
+    def start_face_refresh(self) -> None:
+        if self._refresh is None or self._refresh.done():
+            self._refresh = asyncio.create_task(self.refresh_faces())
+
+    async def refresh_faces(self) -> None:
+        """Upgrade pending camera crops in the background when the active face model changes."""
+        if self.faces is None or not self.faces.ready:
+            return
+        analyzer = self.faces.analyzer
+        encoder = analyzer.model_id
+        try:
+            rows = await asyncio.to_thread(self.store.faces)
+            stale = [r for r in rows if r["encoder"] != encoder]
+            if not stale:
+                return
+            updated = 0
+            batch_size = 16
+            for start in range(0, len(stale), batch_size):
+                batch = stale[start:start + batch_size]
+                photos = await asyncio.to_thread(self.store.photos, [r["id"] for r in batch])
+                vectors = []
+                for row in batch:
+                    if self._closing or analyzer.model_id != encoder:
+                        return
+                    photo = photos.get(row["id"])
+                    if photo is None:
+                        continue
+                    try:
+                        vector = await asyncio.to_thread(_pending_embedding, analyzer, photo)
+                    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                        self._failed("face crop", exc)
+                        continue
+                    if vector is not None:
+                        vectors.append((row["id"], row["encoder"], vector))
+                if self._closing or analyzer.model_id != encoder:
+                    return
+                if vectors:
+                    updated += await asyncio.to_thread(self.store.refresh_face_vectors, encoder, vectors)
+            LOG.info("Updated %d of %d pending face embeddings for the active model", updated, len(stale))
+            if updated:
+                await asyncio.to_thread(self.recheck_faces)
+        except Exception as exc:
+            self._failed("face refresh", exc)
 
     def set_auto(self, changes: dict[str, Any]) -> None:
         if self.faces is None or not self.faces.ready:

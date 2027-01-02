@@ -343,6 +343,35 @@ def test_faces_from_other_sites_cannot_join_the_shared_gallery(people):
     assert not list(root.iterdir())
 
 
+async def test_different_people_is_pair_specific_reversible_and_follows_gallery_changes(people, config):
+    trainer, root = people
+    for name in ("Alex", "Blair", "Casey"):
+        (root / name).mkdir()
+        (root / name / "01.jpg").write_bytes(jpeg())
+    assert len(trainer.people()["alike"]) == 3
+    app = create_status_app(dict, list, config=config, trainer=trainer)
+    async with TestClient(TestServer(app)) as client:
+        change = {"action": "differentPeople", "a": "Blair", "b": "Alex", "different": True}
+        assert (await client.post("/api/training", json=change)).status in (401, 403)
+        for invalid in ({"a": "Missing"}, {"a": "Alex"}, {"different": "false"}):
+            assert (await client.post("/api/training", headers=TOKEN, json=change | invalid)).status == 400
+        for different in (True, True, False, True):
+            response = await client.post("/api/training", headers=TOKEN, json=change | {"different": different})
+            assert response.status == 200
+            state = (await response.json())["people"]
+            assert len(state["alike"]) == (2 if different else 3)
+            assert state["different"] == ([{"a": "Alex", "b": "Blair"}] if different else [])
+            assert [p["photos"] for p in state["people"]] == [1, 1, 1]
+    trainer = Trainer(config, FakeEmbedder(), trainer.faces)
+    trainer.merge_people("Alex", "Zoe")
+    assert trainer.people()["different"] == [{"a": "Blair", "b": "Zoe"}]
+    trainer.merge_people("Zoe", "Casey")
+    assert not trainer.people()["alike"]
+    trainer.delete_person_photo("Blair", "01.jpg")
+    trainer.upload_face("Blair", jpeg())
+    assert len(trainer.people()["alike"]) == 1
+
+
 def test_merge_keeps_every_photo(people):
     trainer, root = people
     for name in ("Alex", "Alex Doe"):

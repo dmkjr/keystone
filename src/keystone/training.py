@@ -582,6 +582,14 @@ class Trainer:
                 return existing
         return root / name
 
+    def different_people(self, first: Any, second: Any, different: Any) -> None:
+        gallery = self._gallery()
+        with gallery.lock:
+            a, b = sorted((clean_name(first), clean_name(second)))
+            if not isinstance(different, bool) or a == b or a not in gallery.people or b not in gallery.people:
+                raise ValueError("Choose two different known people")
+            self.store.set_distinct(a, b, different)
+
     def people(self) -> dict[str, Any]:
         if self.faces is None or not self.faces.ready:
             return {"ready": False, "people": [], "alike": []}
@@ -593,13 +601,15 @@ class Trainer:
             person["photos" if entry.status == "ok" else "unusable"] += 1
             person["learned"] += is_learned(entry.path)
         known = sorted(gallery.people.values(), key=lambda p: p.name)
+        distinct = self.store.distinct_people()
         alike = [
             {"a": a.name, "b": b.name, "score": round(float(a.centroid @ b.centroid), 3)}
             for i, a in enumerate(known) for b in known[i + 1:]
-            if float(a.centroid @ b.centroid) >= _SAME_PERSON
+            if (a.name, b.name) not in distinct and float(a.centroid @ b.centroid) >= _SAME_PERSON
         ]
         return {
             "ready": True, "people": sorted(listed.values(), key=lambda p: p["name"].casefold()),
+            "different": [{"a": a, "b": b} for a, b in sorted(distinct) if a in gallery.people and b in gallery.people],
             "alike": sorted(alike, key=lambda p: -p["score"]),
         }
 
@@ -872,7 +882,7 @@ class Trainer:
                     path.rename(destination)
                 old.rmdir()
             gallery.sync()
-        self.store.rename_matches(old.name, new.name)
+            self.store.rename_matches(old.name, new.name)
         self._load_corrections()
         self.recheck_faces()
 
@@ -886,6 +896,7 @@ class Trainer:
             path.unlink()
             if not any(folder.iterdir()):
                 folder.rmdir()
+                self.store.forget_distinctions(folder.name)
             gallery.sync()
         self.store.forget_learned([path.name])
 
@@ -902,5 +913,6 @@ class Trainer:
                 path.unlink()
             folder.rmdir()
             gallery.sync()
-        self.store.delete_matches(folder.name)
+            self.store.forget_distinctions(folder.name)
+            self.store.delete_matches(folder.name)
         self._load_corrections()

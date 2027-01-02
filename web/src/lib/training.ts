@@ -44,7 +44,7 @@ export type Overview = {
   faces: number
   auto: AutoNaming
   learned: number
-  people: { ready: boolean; people: Person[]; alike: { a: string; b: string; score: number }[] }
+  people: { ready: boolean; people: Person[]; different?: { a: string; b: string }[]; alike: { a: string; b: string; score: number }[] }
   encoder: string
   sites: string[]
   training: string | null

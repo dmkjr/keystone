@@ -299,3 +299,24 @@ def test_recheck_respects_settings_and_only_resolves_eligible_local_samples(hous
     assert found["event"] == "eligible" and 0.5 <= found["sure"] < 0.99
     assert [r["id"] for r in trainer.store.faces()] == [stale]
     assert not trainer.store.sample_rows([foreign])[0]["dismissed"]
+
+
+def test_saved_upload_survives_failed_recheck_and_pending_face_can_retry(household, monkeypatch, caplog):
+    trainer, _gallery, root = household
+    trainer.store.add_samples([dict(site="", camera="cam", event="older", tracker=0, kind="face",
+                                    captured=123, encoder="faces", vector=look(1, 9), photo=shot(1, 9))])
+
+    def unavailable(_matches):
+        raise sqlite3.OperationalError("private detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(trainer.store, "accept_faces", unavailable)
+        filename = trainer.upload_face("Alex", shot(1, 8))
+
+    assert list((root / "Alex").glob("trained-*")) == [root / "Alex" / filename]
+    assert trainer.last_error == "face recheck: OperationalError"
+    assert "face recheck" in caplog.text and "private detail" not in caplog.text
+    assert len(trainer.store.faces()) == 1
+    trainer.recheck_faces()
+    assert not trainer.store.faces()
+    assert [m["event"] for m in trainer.store.matches(0, 10)] == ["older"]

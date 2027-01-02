@@ -280,6 +280,8 @@ class AccelerationConfig:
 
 
 MAX_CAMERA_FACE_SCAN_ROTATIONS = 4
+# Target interval per camera. Queued frames can trigger native face scans closer together.
+FACE_SCAN_INTERVAL_S = 1.5
 
 
 def normalize_face_scan_rotations(
@@ -314,6 +316,12 @@ def normalize_face_scan_rotations(
 
 
 CAMERA_CONFIDENCE_THRESHOLD_TYPES: tuple[str, ...] = ("person", "vehicle", "animal")
+
+
+def _parse_camera_bool(raw: Any, *, field_name: str) -> bool | None:
+    if raw is None or isinstance(raw, bool):
+        return raw
+    raise ValueError(f"{field_name} must be a boolean (got {raw!r})")
 
 
 def _parse_camera_float(
@@ -377,6 +385,10 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    face_scan_interval_until_face: float | None = None
+    face_confirms_person: bool | None = None
+    aac_passthrough: str | None = None
+    face_scan_person_regions: bool | None = None
 
 
 def lookup_camera_config(
@@ -835,6 +847,8 @@ class Config:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
             self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
+        if not isinstance(self.controller.host, str) or not self.controller.host.strip():
+            raise ValueError("controller.host must be a nonempty string")
         if not self.device.advertise_ip:
             self.device.advertise_ip = detect_local_ip(self.controller.host)
         if self.device.mac:
@@ -988,6 +1002,20 @@ class Config:
                 entry.face_scan_rotations,
                 field_name=f"cameras.{key}.face_scan_rotations",
             )
+            entry.face_scan_interval_until_face = _parse_camera_float(
+                entry.face_scan_interval_until_face,
+                field_name=f"cameras.{key}.face_scan_interval_until_face",
+                lo=0.0,
+                hi=FACE_SCAN_INTERVAL_S,
+            )
+            entry.face_confirms_person = _parse_camera_bool(
+                entry.face_confirms_person,
+                field_name=f"cameras.{key}.face_confirms_person",
+            )
+            entry.face_scan_person_regions = _parse_camera_bool(
+                entry.face_scan_person_regions,
+                field_name=f"cameras.{key}.face_scan_person_regions",
+            )
             entry.confidence_threshold = _parse_camera_confidence_threshold(
                 entry.confidence_threshold,
                 field_name=f"cameras.{key}.confidence_threshold",
@@ -996,6 +1024,10 @@ class Config:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            if entry.aac_passthrough is False:
+                entry.aac_passthrough = "off"
+            if entry.aac_passthrough not in (None, "auto", "off"):
+                raise ValueError(f"cameras.{key}.aac_passthrough must be auto or off")
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1763,8 +1795,12 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
                 face_scan_rotations=entry.get("face_scan_rotations", []),
+                face_scan_interval_until_face=entry.get("face_scan_interval_until_face"),
+                face_confirms_person=entry.get("face_confirms_person"),
+                face_scan_person_regions=entry.get("face_scan_person_regions"),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                aac_passthrough=entry.get("aac_passthrough"),
             )
     return parsed
 

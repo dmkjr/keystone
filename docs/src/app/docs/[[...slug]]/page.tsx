@@ -1,5 +1,4 @@
 import type { ComponentProps } from 'react';
-import { ReleaseAnchor } from '@/components/release-anchor';
 import art from '@/lib/release-art.json';
 import { source } from '@/lib/source';
 import {
@@ -93,10 +92,19 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         </>
       )}
       <DocsBody className={changelog ? 'changelog' : undefined}>
-        {changelog && <ReleaseAnchor />}
         <MDX
           components={getMDXComponents({
-            a: Link,
+            a: changelog ? ({ href, children, ...props }) => {
+              const username = href?.match(/^https:\/\/github\.com\/([\w-]+)$/)?.[1];
+              if (!username || children !== `@${username}`) return <Link href={href} {...props}>{children}</Link>;
+              return (
+                <a href={href} className="contributor">
+                  <img src={`https://github.com/${username}.png?size=48`} alt="" width={20} height={20}
+                    loading="lazy" referrerPolicy="no-referrer" />
+                  {children}
+                </a>
+              );
+            } : Link,
             ...(changelog && { p: (props) => <ReleaseParagraph latest={latest} {...props} /> }),
           })}
         />

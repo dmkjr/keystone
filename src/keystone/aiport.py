@@ -96,6 +96,7 @@ from .auth import (
 )
 from .config import (
     AIPORT_OBJECT_TYPES,
+    FACE_SCAN_INTERVAL_S,
     PROTECT_API_PORT,
     CameraContextConfig,
     Config,
@@ -112,6 +113,7 @@ from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
+from .native_face import PERSON_LINK_MIN_CONTAINMENT, ReportedFace, face_containment, is_new_face
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
 from .onvif_substream import discover_onvif_substream
@@ -342,6 +344,7 @@ class PairedCameraState:
     height: int = 1080
     fps: int = 25
     audio: bool = True
+    aac_passthrough: str = "off"
     destination: str = ""
     stream_name: str = ""
     relay_channel: str = "video1"
@@ -405,6 +408,9 @@ class PairedCameraState:
     audio_events_by_type: dict[str, int] = field(default_factory=dict)
     last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
     last_face_scan_frame: int | None = None  # frames_analyzed at the last native face scan
+    # The same two clocks for the last scan that reported every face, and faces reported since
+    last_face_report: tuple[float, int | None] = (0.0, None)
+    reported_faces: list[ReportedFace] = field(default_factory=list)
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
@@ -488,8 +494,6 @@ class MotionDecoderSchedule:
         return True
 
 
-# Target interval per camera. Queued frames can trigger native face scans closer together.
-FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
 _SUBSTREAM_RECOVERY_OUTAGE_DELAY_S = 2.0
 _SUBSTREAM_RECOVERY_BACKOFF_S = (300.0, 900.0, 3600.0)
@@ -543,6 +547,36 @@ def person_face_regions(
         if region[2] - region[0] > 0.01 and region[3] - region[1] > 0.01:
             regions.append(region)
     return regions
+
+
+# A face box can stick out of its own person's box by about this share, so an overlapping ignored
+# person must contain clearly more of the face to claim it.
+IGNORED_PERSON_FACE_MARGIN = 0.2
+
+
+def faces_of_tracked_persons(
+    faces: list[DetectedFace], tracked: list[Any], ignored: list[Any], *, strict: bool
+) -> list[DetectedFace]:
+    """Drop faces that lie only on ignored people.
+
+    ``strict`` also drops faces on nobody, and overlapped faces that clearly fit an ignored person better.
+    """
+
+    def fit(face: DetectedFace, dets: list[Any]) -> float:
+        boxes = (d.box_1000 for d in dets if d.object_type == "person")
+        return max((face_containment(face.box_1000(), box) for box in boxes), default=0.0)
+
+    kept = []
+    for face in faces:
+        own, other = fit(face, tracked), fit(face, ignored)
+        on_tracked = own >= PERSON_LINK_MIN_CONTAINMENT
+        if strict:
+            keep = on_tracked and other <= own + IGNORED_PERSON_FACE_MARGIN
+        else:
+            keep = on_tracked or other < PERSON_LINK_MIN_CONTAINMENT
+        if keep:
+            kept.append(face)
+    return kept
 
 
 # Audio pipeline reads 8 Silero frames (256 ms of 16 kHz s16le mono) per batch.
@@ -1253,6 +1287,21 @@ class AiPortService:
             if cam_id and cam_mac:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
+        for cam in self._cameras.values():
+            if cam.tracker is not None:
+                cam.tracker.face_confirms_person = self._camera_face_confirms_person(cam.device_id)
+            mode = self._camera_aac_passthrough(cam.device_id)
+            if mode != cam.aac_passthrough:
+                cam.aac_passthrough = mode
+                for relay in (cam.relay, cam.substream_relay):
+                    if isinstance(relay, FlvStreamRelay):
+                        relay.set_aac_passthrough(mode)
+
+    def _camera_aac_passthrough(self, device_id: str) -> str:
+        for entry in self._camera_config_entries(device_id):
+            if entry.aac_passthrough is not None:
+                return entry.aac_passthrough
+        return "off"
 
     def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
         """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
@@ -1271,6 +1320,24 @@ class AiPortService:
             if entry.face_scan_rotations:
                 return tuple(entry.face_scan_rotations)
         return ()
+
+    def _camera_face_scan_interval_until_face(self, device_id: str) -> float | None:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_scan_interval_until_face is not None:
+                return entry.face_scan_interval_until_face
+        return None
+
+    def _camera_face_confirms_person(self, device_id: str) -> bool:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_confirms_person is not None:
+                return entry.face_confirms_person
+        return False
+
+    def _camera_face_scan_person_regions(self, device_id: str) -> bool:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_scan_person_regions is not None:
+                return entry.face_scan_person_regions
+        return True
 
     def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
         for entry in self._camera_config_entries(device_id):
@@ -2648,6 +2715,7 @@ class AiPortService:
             return {"status": "error", "description": "missing streamUrl"}
 
         audio = bool(payload.get("audio", True))
+        aac_passthrough = self._camera_aac_passthrough(dev_id)
         cam = self._cameras.get(dev_id)
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
@@ -2655,11 +2723,14 @@ class AiPortService:
         elif (
             cam.stream_url != stream_url
             or cam.audio != audio
+            or cam.aac_passthrough != aac_passthrough
             or getattr(cam.relay, "avc_incompatible", False)
         ):
             await self._stop_camera_pipelines(cam)
             if self._stopping:
                 return {"status": "error", "description": "AI Port is stopping"}
+            # Protect can refresh the camera ID mapping while the old pipelines stop.
+            aac_passthrough = self._camera_aac_passthrough(dev_id)
             cam.stream_url = stream_url
             self._clear_substream_state(cam)
             cam.substream_recovery_failures = 0
@@ -2693,6 +2764,7 @@ class AiPortService:
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
         cam.audio = audio
+        cam.aac_passthrough = aac_passthrough
 
         if cam.relay is None:
             cam.relay = self._create_camera_relay(cam)
@@ -2765,6 +2837,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_wanted=lambda: self._audio_vad_wanted(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2801,6 +2874,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
@@ -3724,6 +3798,7 @@ class AiPortService:
                 reentry_ms=int(self.config.aiport.reentry_seconds * 1000),
                 frame_aspect=cam.width / cam.height,
                 thumbnail_priority=tuple(self.config.aiport.thumbnail_priority),
+                face_confirms_person=self._camera_face_confirms_person(cam.device_id),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
@@ -4073,6 +4148,8 @@ class AiPortService:
 
                 while self._audio_vad_wanted(cam):
                     timeout = AUDIO_VAD_READ_TIMEOUT if got_audio else AUDIO_VAD_FIRST_READ_TIMEOUT
+                    if not got_audio and relay is not None:
+                        timeout = relay.first_pcm_timeout(timeout)
                     try:
                         chunk = await asyncio.wait_for(
                             proc.stdout.readexactly(AUDIO_VAD_BATCH_BYTES), timeout=timeout
@@ -4262,39 +4339,64 @@ class AiPortService:
             await cam.relay.stop()
             cam.relay = None
 
-    def _face_scan_due(self, cam: PairedCameraState, now_mono: float, interval: float) -> bool:
+    def _face_scan_enabled(self, cam: PairedCameraState) -> bool:
+        recognizer = self.face_recognizer
+        return bool(
+            recognizer is not None
+            and self.native_faces_enabled
+            and recognizer.ready
+            and "face" in cam.enabled_types
+            and cam.tracker is not None
+        )
+
+    def _face_scan_due(
+        self,
+        cam: PairedCameraState,
+        now_mono: float,
+        interval: float,
+        last: tuple[float, int | None] | None = None,
+    ) -> bool:
         """Schedule face scans by analyzed-frame stride with a wall-clock fallback for idle gaps."""
-        if interval <= 0.0 or now_mono - cam.last_face_scan >= interval:
+        last_mono, last_frame = last or (cam.last_face_scan, cam.last_face_scan_frame)
+        if interval <= 0.0 or now_mono - last_mono >= interval:
             return True
-        if cam.last_face_scan_frame is None or cam.frames_analyzed <= cam.last_face_scan_frame:
+        if last_frame is None or cam.frames_analyzed <= last_frame:
             return False
         fps = max(float(self.config.aiport.detect_fps), 0.1)
         stride = math.ceil(interval * fps - 1e-9)
-        return (cam.frames_analyzed - cam.last_face_scan_frame) >= stride
+        return (cam.frames_analyzed - last_frame) >= stride
 
     async def _maybe_scan_faces(
-        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
+        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float, **observation: Any
     ) -> list[DetectedFace] | None:
-        """Throttled native face extraction while a person is visible (shared FaceRecognizer)."""
-        recognizer = self.face_recognizer
-        if (
-            recognizer is None
-            or not self.native_faces_enabled
-            or not recognizer.ready
-            or "face" not in cam.enabled_types
-            or cam.tracker is None
-        ):
+        """Throttled native face extraction while a person is visible (shared FaceRecognizer).
+
+        ``observation`` holds the other ``SmartDetectTracker.update`` arguments for this frame.
+        """
+        if not self._face_scan_enabled(cam):
             return None
-        regions = person_face_regions(dets)
+        recognizer, tracker = self.face_recognizer, cam.tracker
+        assert recognizer is not None and tracker is not None
+        until_face = self._camera_face_scan_interval_until_face(cam.device_id)
+        brief_capture = "person" in tracker.allowed_types and (
+            until_face is not None or tracker.face_confirms_person
+        )
+        regions = person_face_regions([d for d in dets if tracker.tracks_detection(d)] if brief_capture else dets)
         if not regions:
             return None
-        if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
+        interval = FACE_SCAN_INTERVAL_S if until_face is None else until_face
+        if not self._face_scan_due(cam, now_mono, interval):
             return None
         gallery = getattr(recognizer, "gallery", None)
-        if not cam.tracker.needs_face_scan(has_gallery=bool(gallery and gallery.people)):
-            return None
+        if not (brief_capture and tracker.has_unfaced_person(dets, frame, **observation)):
+            if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
+                return None
+            if not tracker.needs_face_scan(has_gallery=bool(gallery and gallery.people)):
+                return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
         cam.last_face_scan_frame = cam.frames_analyzed
+        if not self._camera_face_scan_person_regions(cam.device_id):
+            regions = []  # people still trigger the scan, but only the full frame is searched
         rotations = self._camera_face_scan_rotations(cam.device_id)
         try:
             faces = await asyncio.to_thread(
@@ -4303,6 +4405,24 @@ class AiPortService:
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None
+        if not self._face_scan_enabled(cam):
+            return None  # Face was turned off during inference
+        # The detector also searches the full frame, so drop faces of people the tracker ignores.
+        tracked = [d for d in dets if tracker.tracks_detection(d)]
+        ignored = [d for d in dets if tracker.ignores_person(d)]
+        found = faces = faces_of_tracked_persons(faces, tracked, ignored, strict=brief_capture)
+        if brief_capture:
+            # Faster scans keep finding the same people; report each face once per normal interval.
+            if self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S, cam.last_face_report):
+                if faces:
+                    cam.last_face_report = (now_mono, cam.frames_analyzed)
+                    cam.reported_faces.clear()
+            else:
+                faces = [face for face in faces if is_new_face(face, cam.reported_faces)]
+            for face in faces:
+                if face.embedding is not None:
+                    name = face.match.name if face.match is not None else None
+                    cam.reported_faces.append((name, face.embedding))
         if faces:
             cam.faces_detected += len(faces)
             self.total_faces += len(faces)
@@ -4340,7 +4460,7 @@ class AiPortService:
                 },
                 thumb_jpeg=thumb_bytes,
             )
-        return faces
+        return found
 
     def _lpr_ready_for(self, cam: PairedCameraState) -> bool:
         return bool(
@@ -5237,7 +5357,20 @@ class AiPortService:
                                         snapshot_frame = hi_res or frame
                                     elif snapshot_frames is not None:
                                         snapshot_frame = await snapshot_frames.frame(frame_index) or frame
-                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono)
+                                faces = await self._maybe_scan_faces(
+                                    cam,
+                                    all_dets,
+                                    snapshot_frame,
+                                    now_mono,
+                                    wall_ms=wall_ms,
+                                    stream_ms=stream_ms,
+                                    clock_epoch=clock_epoch,
+                                    frame_timeline_ms=round(cam.analyzer_timeline_ms),
+                                    camera_source=cam.has_selected_motion_subscription,
+                                    box_motion_fn=motion_gate.box_has_motion,
+                                    box_foreground_fn=motion_gate.box_foreground,
+                                    fixtures=fixtures,
+                                )
                                 if scan_standalone_plates:
                                     for plate in await self._scan_plates(cam, snapshot_frame, wall_ms, []):
                                         det = Detection(
@@ -5247,6 +5380,8 @@ class AiPortService:
                                         if cam.tracker.matches_zone(det):
                                             all_dets.append(det)
                                             await self._record_plate(cam, plate)
+                                if faces and not self._face_scan_enabled(cam):
+                                    faces = None
                             events = cam.tracker.update(
                                 all_dets,
                                 snapshot_frame,

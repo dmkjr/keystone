@@ -8,6 +8,7 @@ import re
 import urllib.parse
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -89,15 +90,32 @@ def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():
     assert _same_stream_target("rtsp://192.0.2.10/cam", "rtsp://192.0.2.10:554/cam")
 
 
-async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite():
+@pytest.mark.parametrize(
+    ("host", "media_target"),
+    [
+        ("127.0.0.1", "/onvif/media"),
+        ("127.0.0.1", "/onvif/media?q=a/b"),
+        ("127.0.0.1", "/onvif/media?q=a%2Fb"),
+        ("cámara.example", "/onvif/media?q=a%2Fb"),
+    ],
+)
+async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite(
+    host: str, media_target: str
+):
+    class LoopbackResolver(aiohttp.ThreadedResolver):
+        async def resolve(self, host, port=0, family=0):
+            assert host == "xn--cmara-xqa.example"
+            return await super().resolve("127.0.0.1", port, family)
+
     realm = "cam-realm"
     nonce = "deadbeef1234"
     expected_user = "camuser"
     expected_pass = "s3cr3t!"
+    seen_targets: list[str] = []
     seen_ncs: list[str] = []
 
     def _check_digest(auth: str, uri: str) -> bool:
-        if not auth.startswith("Digest "):
+        if not auth.startswith("Digest ") or f'uri="{uri}"' not in auth:
             return False
         ha1 = hashlib.md5(f"{expected_user}:{realm}:{expected_pass}".encode()).hexdigest()
         ha2 = hashlib.md5(f"POST:{uri}".encode()).hexdigest()
@@ -121,14 +139,15 @@ async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite():
         xml = (
             '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
             "<s:Body><GetCapabilitiesResponse><Capabilities>"
-            f"<Media><XAddr>http://198.51.100.99:{request.url.port}/onvif/media</XAddr></Media>"
+            f"<Media><XAddr>http://198.51.100.99:{request.url.port}{media_target}</XAddr></Media>"
             "</Capabilities></GetCapabilitiesResponse></s:Body></s:Envelope>"
         )
         return web.Response(text=xml, content_type="application/soap+xml")
 
     async def handle_media(request: web.Request) -> web.Response:
+        seen_targets.append(request.raw_path)
         auth = request.headers.get("Authorization", "")
-        if not _check_digest(auth, request.path):
+        if not _check_digest(auth, request.raw_path):
             # Return both Basic and Digest challenges to verify Digest is preferred.
             resp = web.Response(status=401)
             resp.headers.add("WWW-Authenticate", f'Basic realm="{realm}"')
@@ -170,15 +189,19 @@ async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite():
     port = site._server.sockets[0].getsockname()[1]
 
     try:
-        sub = await discover_onvif_substream(
-            f"rtsp://{expected_user}:s3cr3t%21@127.0.0.1:554/media/video1",
-            main_width=3840,
-            ports=(port,),
-        )
+        connector = aiohttp.TCPConnector(resolver=LoopbackResolver())
+        async with aiohttp.ClientSession(connector=connector) as session:
+            sub = await discover_onvif_substream(
+                f"rtsp://{expected_user}:s3cr3t%21@{host}:554/media/video1",
+                main_width=3840,
+                ports=(port,),
+                session=session,
+            )
+        assert seen_targets == [media_target] * 4
         assert sub is not None
         assert sub.profile_token == "media_profile2"
         assert (sub.width, sub.height, sub.fps, sub.bitrate_kbps) == (1280, 720, 10, 1024)
-        assert sub.url == f"rtsp://{expected_user}:s3cr3t%21@127.0.0.1:554/media/video2"
+        assert sub.url == f"rtsp://{expected_user}:s3cr3t%21@{host}:554/media/video2"
         # Reused nonce must increment nc monotonically.
         assert seen_ncs == ["00000001", "00000002"]
     finally:
@@ -264,7 +287,8 @@ async def test_discover_onvif_substream_wsse_fallback_and_no_basic_leak():
         await runner.cleanup()
 
 
-async def test_discover_onvif_substream_media2_and_port_fallback():
+@pytest.mark.parametrize("relative_media1", [False, True])
+async def test_discover_onvif_substream_media2_and_port_fallback(relative_media1: bool):
     """Non-ONVIF HTML/404/redirect on first port continues to second port; Media2 GetServices works."""
     redirect_followed = False
 
@@ -279,9 +303,15 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
     async def handle_device_m2(request: web.Request) -> web.Response:
         body = await request.text()
         if "GetServices" in body:
+            media1 = (
+                "<Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>"
+                "<XAddr>onvif/media</XAddr></Service>"
+                if relative_media1
+                else ""
+            )
             xml = (
                 '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-                "<s:Body><GetServicesResponse><Service>"
+                f"<s:Body><GetServicesResponse>{media1}<Service>"
                 "<Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace>"
                 f"<XAddr>http://127.0.0.1:{request.url.port}/onvif/media2_service</XAddr>"
                 "</Service></GetServicesResponse></s:Body></s:Envelope>"
@@ -878,18 +908,93 @@ async def test_aiport_camera_substream_discovery_override(
         await svc.stop()
 
 
-@pytest.mark.parametrize("invalid_value", ['"maybe"', "3"])
-def test_camera_substream_discovery_rejects_invalid_yaml_value(tmp_path: Path, invalid_value):
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value"),
+    [("substream_discovery", '"maybe"'), ("substream_discovery", "3"),
+     ("aac_passthrough", '"maybe"'), ("aac_passthrough", "3"), ("aac_passthrough", "true")],
+)
+def test_camera_override_rejects_invalid_yaml_value(tmp_path: Path, field_name, invalid_value):
     path = tmp_path / "config.yaml"
     path.write_text(
         "device: {advertise_ip: 127.0.0.1}\n"
         'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
-        f"    substream_discovery: {invalid_value}\n",
+        f"    {field_name}: {invalid_value}\n",
         encoding="utf-8",
     )
-    message = "cameras.aa:bb:cc:dd:ee:01.substream_discovery must be a boolean"
+    expected_type = "auto or off" if field_name == "aac_passthrough" else "a boolean"
+    message = f"cameras.aa:bb:cc:dd:ee:01.{field_name} must be {expected_type}"
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         load_config(path, use_env=False, yaml_warnings=[])
+
+
+def _aac_service(tmp_path: Path, monkeypatch, mac_setting, protect_setting):
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport: {enabled: true, camera_motion_events: off, substream_discovery: false}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    aac_passthrough: {mac_setting}\n"
+        '  "6b039e9301c6cf03e415a5aa":\n'
+        f"    aac_passthrough: {protect_setting}\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    cameras = [{"id": "6b039e9301c6cf03e415a5aa", "mac": "AA:BB:CC:DD:EE:01", "name": "Camera"}]
+    return svc, cameras
+
+
+@pytest.mark.parametrize(
+    ("mac_setting", "protect_setting", "expected"),
+    [("null", "null", "off"), ("null", "auto", "auto"),
+     ("off", "auto", "off"), ("auto", "false", "auto")],
+)
+@pytest.mark.parametrize("late_mapping", [False, True])
+async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_setting, protect_setting, expected, late_mapping):
+    svc, cameras = _aac_service(tmp_path, monkeypatch, mac_setting, protect_setting)
+    if not late_mapping:
+        svc._update_camera_names(cameras)
+    try:
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main"})
+        cam = svc._cameras["AABBCCDDEE01"]
+        cam.substream_relay = svc._create_substream_relay(cam, "rtsp://127.0.0.1/sub")
+        if late_mapping:
+            svc._update_camera_names(cameras)
+        assert cam.substream_relay.aac_passthrough == expected
+        assert cam.aac_passthrough == expected
+        assert cam.relay.aac_passthrough == expected
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize(("initial", "expected"), [("off", "auto"), ("auto", "off")])
+async def test_aac_mapping_changes_during_relay_shutdown(tmp_path: Path, monkeypatch, initial, expected):
+    svc, cameras = _aac_service(tmp_path, monkeypatch, "null", "auto")
+    if initial == "auto":
+        svc._update_camera_names(cameras)
+    try:
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main"})
+        cam = svc._cameras["AABBCCDDEE01"]
+        old_relay = cam.relay
+        assert old_relay.aac_passthrough == initial
+        stop = old_relay.stop
+
+        async def stop_with_mapping_change():
+            svc._update_camera_names(cameras if expected == "auto" else [])
+            await stop()
+
+        monkeypatch.setattr(old_relay, "stop", stop_with_mapping_change)
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/new"})
+        assert cam.relay is not old_relay
+        cam.substream_relay = svc._create_substream_relay(cam, "rtsp://127.0.0.1/sub")
+        assert cam.aac_passthrough == expected
+        assert cam.relay.aac_passthrough == expected
+        assert cam.substream_relay.aac_passthrough == expected
+    finally:
+        await svc.stop()
 
 
 async def test_flv_relay_wait_until_ready_fails_fast_and_fires_on_unavailable(tmp_path: Path):

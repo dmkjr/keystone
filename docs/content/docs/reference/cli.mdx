@@ -7,7 +7,7 @@ icon: Terminal
 The `keystone` command starts the daemon and runs the setup and maintenance tools: config generation, TLS pinning, health checks, cross-VLAN discovery, adoption reset, face gallery checks and macOS service setup.
 
 ```text
-keystone [-h] [--version] {run,trust,announce,init,faces,macos,doctor,reset-adoption} ...
+keystone [-h] [--version] {run,trust,trust-recover,announce,init,faces,macos,doctor,reset-adoption} ...
 ```
 
 | Subcommand | What it does |
@@ -15,6 +15,7 @@ keystone [-h] [--version] {run,trust,announce,init,faces,macos,doctor,reset-adop
 | [`init`](#init) | Generate a starter YAML config file |
 | [`run`](#run) | Start the local AI Key daemon |
 | [`trust`](#trust) | Inspect and optionally pin UniFi Protect TLS certs |
+| [`trust-recover`](#trust-recover) | Inspect or replace one existing controller certificate pin |
 | [`doctor`](#doctor) | Check Keystone dependencies and network readiness |
 | [`announce`](#announce) | Send a one-shot unicast v1 discovery packet to Protect (for cross-VLAN adoption) |
 | [`reset-adoption`](#reset-adoption) | Clear adoption state, MACs, and device certs while keeping models and history |
@@ -231,19 +232,44 @@ keystone trust -c config.yaml --pin
 keystone trust -c config.yaml --pin --control-fingerprint <SHA256>
 ```
 
+## trust-recover [#trust-recover]
+
+If Find Anything reports **Certificate mismatch**, Keystone has refused the search certificate. Control and AI Port can still work. Leave the pin in place until you can verify the rotation.
+
+Run the command locally as the service user with the same config, environment, working directory and state volume as the service. Choose one connection: `search` (Find Anything), `control` (also used for media) or `api` (Protect integration API on TCP 443). The older `trust --pin` processes multiple channels and can save earlier pins before a later check fails.
+
+1. Inspect the endpoint, pin source and full previous and presented SHA-256 fingerprints. This only probes TLS and prints the comparison. A successful inspection can report a mismatch.
+
+   ```bash
+   keystone trust-recover search -c config.yaml
+   ```
+
+2. Confirm the **full new leaf certificate SHA-256** for that port through a separate trusted source, such as an administrator with direct console access. The presented value alone is insufficient. If the source is a YAML setting or environment variable, update that setting after verification and restart Keystone. Environment variables override YAML. The command refuses to replace managed pins.
+3. For an existing state file, supply both the previous fingerprint from inspection and the independently verified replacement (64 hexadecimal digits each, optional colons).
+
+   ```bash
+   keystone trust-recover search -c config.yaml --previous "$OLD_SHA256" --verified "$VERIFIED_SHA256"
+   ```
+
+   Keystone probes the peer again and rechecks the pin and configuration before replacing only `controller-search.sha256`. It leaves first-use PEM snapshots, other pins and adoption intact. If another Keystone operation changes the selected pin during a probe, both `trust --pin` and `trust-recover` refuse the stale write. Inspect the pin again before retrying. Explicit daemon configuration still takes precedence. Avoid simultaneous manual edits or service configuration changes. The command only sees its own environment and coordinates writes with Keystone on the same state directory.
+4. Restart Keystone. Running connections keep the old pin until restart. Check that the device remains adopted and run a Find Anything query for a known recording to confirm results.
+
+This command requires an existing pin. It cannot approve changes from the dashboard or repair first-time setup.
+
 ## doctor [#doctor]
 
 Runs read-only checks of the local install and its configured dependencies. It prints one line per check with `OK`, `FAIL`, `INFO` or `WARN`, and exits with status `1` if any `OK`/`FAIL` check fails.
 
 ```text
-keystone doctor [-c CONFIG]
+keystone doctor [-c CONFIG] [--check-aiport-ip IP]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-c`, `--config` | `KEYSTONE_CONFIG`; on macOS the Homebrew config; else built-in defaults | Path to YAML config file |
+| `--check-aiport-ip` | off | Check only a proposed IPv4 address for an extra AI Port on this host |
 
-What it checks:
+Without `--check-aiport-ip`, doctor runs these checks:
 
 - **FFmpeg:** the configured FFmpeg executable runs.
 - **Hardware acceleration:** `/dev/dri` render nodes with vendor, path, read/write access and GID; AMD ROCm (`/dev/kfd`) and NVIDIA device files; whether video decode uses VA-API, VideoToolbox or software; the available ONNX Runtime providers; OpenVINO devices (when `acceleration.provider` is `auto` or `openvino`); and driver hints as `WARN` lines. Use it for local device permissions and driver diagnostics.
@@ -259,6 +285,20 @@ On macOS, run `keystone doctor` after setup and again after opening **UniFi Devi
 ```bash
 keystone doctor
 ```
+
+### Check an extra AI Port address [#check-aiport-ip]
+
+Run this on the host that will run the extra AI Port, using the primary instance's config and environment. Supply a dotted IPv4 unicast address already assigned to the host.
+
+```bash
+keystone doctor -c config.yaml --check-aiport-ip 192.0.2.51
+```
+
+An enabled primary AI Port blocks the check if it advertises that address or binds TCP `443` on that address or all IPv4 interfaces, even while stopped. An IPv6-only listener on `::` leaves IPv4 available unless another listener occupies it. Keystone resolves inherited addresses and environment overrides as usual. When `device.advertise_ip` is blank, the config loader uses UDP route selection toward the controller to choose a local IP.
+
+Doctor exits `0` only after binding TCP `443` and immediately releasing it. It exits `1` for an invalid address, a config conflict or a failed bind, including insufficient permissions. It skips the usual probes, starts no services and writes no config or state.
+
+The result only covers the local bind at that moment. Loopback works for local tests. Check LAN reachability from Protect separately, then [configure the extra instance](/docs/features/third-party-cameras/#ip-alias).
 
 ## announce [#announce]
 

@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from keystone_perception import BoundingBox, FrameInput, PerceptionRequest, analyze_event
-from keystone_perception.crops import CaptionEvidence
+from keystone_perception.crops import CaptionEvidence, crop_jpegs
 from keystone_perception.motion_detector import link_tracks
 from keystone_perception.vlm import VisionResult
 
@@ -183,3 +183,15 @@ async def test_custom_detector_track_ids_are_preserved():
     assert [b.track_id for b in result.detections] == [42, 42]
     assert result.primary_subject.count == "one"
     assert result.vehicle.direction == "left to right"
+
+
+def test_crop_jpegs_keeps_sub_pixel_and_out_of_frame_regions():
+    buf = BytesIO()
+    Image.new("RGB", (100, 100), (90, 90, 90)).save(buf, format="JPEG")
+    # The first region truncates to a zero-width box, the second sits fully
+    # past the right edge. Each region must still yield exactly one crop.
+    crops = crop_jpegs(buf.getvalue(), [(0.501, 0.10, 0.509, 0.90), (1.20, 0.10, 1.30, 0.90)], 960)
+    assert len(crops) == 2
+    for crop in crops:
+        with Image.open(BytesIO(crop)) as img:
+            assert img.size == (1, 80)

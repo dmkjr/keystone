@@ -145,6 +145,19 @@ def preferred_face(faces: Sequence[DetectedFace]) -> DetectedFace:
     return sharp
 
 
+ReportedFace = tuple[str | None, np.ndarray]
+
+
+def is_new_face(face: DetectedFace, seen: Sequence[ReportedFace]) -> bool:
+    """Prefer gallery identities for Activity when both observations have a match."""
+    return face.embedding is not None and all(
+        face.match.name != name
+        if face.match is not None and name is not None
+        else _cos(face.embedding, embedding) < FACE_DEDUP_SIMILARITY
+        for name, embedding in seen
+    )
+
+
 def deduplicate_event_faces(
     faces: Sequence[DetectedFace],
     *,

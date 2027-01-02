@@ -221,6 +221,12 @@ def crop_jpegs(image: bytes, regions: Sequence[Region], max_side: int) -> list[b
         rgb = frame.convert("RGB")
     crops = []
     for x1, y1, x2, y2 in regions:
-        box = (int(x1 * rgb.width), int(y1 * rgb.height), int(x2 * rgb.width), int(y2 * rgb.height))
-        crops.append(encode_jpeg(rgb.crop(box), max_side)[0])
+        # A sub-pixel region truncates to an empty box, which PIL cannot encode
+        # as JPEG. Clamp to the frame and keep at least one pixel in each
+        # dimension so every region still yields exactly one crop.
+        left = min(max(int(x1 * rgb.width), 0), rgb.width - 1)
+        top = min(max(int(y1 * rgb.height), 0), rgb.height - 1)
+        right = max(left + 1, min(int(x2 * rgb.width), rgb.width))
+        bottom = max(top + 1, min(int(y2 * rgb.height), rgb.height))
+        crops.append(encode_jpeg(rgb.crop((left, top, right, bottom)), max_side)[0])
     return crops

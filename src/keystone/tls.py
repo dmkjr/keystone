@@ -6,6 +6,7 @@ Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for
 from __future__ import annotations
 
 import datetime
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -13,6 +14,9 @@ import logging
 import os
 import socket
 import ssl
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import aiohttp
@@ -167,6 +171,35 @@ def _pin_slug(host: str) -> str:
     return slug
 
 
+@contextmanager
+def pin_write_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize pin writers on a stable inode even when a pin is atomically replaced."""
+    fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def pending_pin_replacement(pin: Path, fingerprint: str) -> Iterator[None]:
+    """Stage a replacement, then lock through the caller's final check and atomic rename."""
+    info = pin.stat()
+    with tempfile.NamedTemporaryFile(dir=pin.parent, delete=False) as tmp:
+        try:
+            tmp.write((fingerprint + "\n").encode("ascii"))
+            tmp.flush()
+            os.fchown(tmp.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(tmp.fileno(), info.st_mode & 0o777)
+            os.fsync(tmp.fileno())
+            with pin_write_lock(pin.parent):
+                yield
+                os.replace(tmp.name, pin)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 def load_or_pin_fingerprint(
     state_dir: Path,
     channel: str,
@@ -197,7 +230,8 @@ def load_or_pin_fingerprint(
 
     if configured_fingerprint:
         expected = normalize_fingerprint(configured_fingerprint)
-        pin_file.write_text(expected + "\n", encoding="ascii")
+        with pin_write_lock(state_dir):
+            pin_file.write_text(expected + "\n", encoding="ascii")
         return expected, pem_file
 
     if pin_file.is_file():
@@ -207,19 +241,22 @@ def load_or_pin_fingerprint(
     if adopt_legacy:
         legacy_pin = state_dir / f"controller-{channel}.sha256"
         legacy_pem = state_dir / f"controller-{channel}.pem"
-        if legacy_pin.is_file():
-            expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
-            pin_file.write_text(expected + "\n", encoding="ascii")
-            if legacy_pem.is_file():
-                pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
-            # Retire the shared pair so it can never be adopted a second time by
-            # a different host.
-            for stale in (legacy_pin, legacy_pem):
-                try:
-                    stale.rename(stale.with_name(stale.name + ".adopted"))
-                except OSError:
-                    pass
-            return expected, pem_file
+        with pin_write_lock(state_dir):
+            if pin_file.is_file():
+                return normalize_fingerprint(pin_file.read_text(encoding="ascii")), pem_file
+            if legacy_pin.is_file():
+                expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
+                pin_file.write_text(expected + "\n", encoding="ascii")
+                if legacy_pem.is_file():
+                    pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
+                # Retire the shared pair so it can never be adopted a second time by
+                # a different host.
+                for stale in (legacy_pin, legacy_pem):
+                    try:
+                        stale.rename(stale.with_name(stale.name + ".adopted"))
+                    except OSError:
+                        pass
+                return expected, pem_file
 
     if not auto_pin:
         raise ValueError(
@@ -229,8 +266,11 @@ def load_or_pin_fingerprint(
 
     der = fetch_peer_certificate_der(host, port)
     actual = cert_fingerprint_sha256(der)
-    pem_file.write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
-    pin_file.write_text(actual + "\n", encoding="ascii")
+    with pin_write_lock(state_dir):
+        if pin_file.is_file():
+            return normalize_fingerprint(pin_file.read_text(encoding="ascii")), pem_file
+        pem_file.write_text(ssl.DER_cert_to_PEM_cert(der), encoding="ascii")
+        pin_file.write_text(actual + "\n", encoding="ascii")
     LOG.info(
         "Pinned controller %s TLS certificate (%s:%d) SHA-256=%s",
         channel,

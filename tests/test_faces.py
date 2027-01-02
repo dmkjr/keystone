@@ -2119,6 +2119,34 @@ async def test_worker_passes_face_scan_rotations_only_for_configured_camera(work
     assert calls == [(1, ()), (1, (60, 90)), (1, ()), (1, (60, 90))]
 
 
+async def test_worker_face_scan_person_regions_only_for_configured_camera(worker_env):
+    worker, _rec, _vision, _embedder, _notifier, _store = worker_env
+    worker.config.cameras["cam_close"] = CameraContextConfig(
+        face_scan_rotations=[90], face_scan_person_regions=False
+    )
+    calls: list[tuple[int, tuple[int, ...]]] = []
+
+    class _SpyFaces:
+        ready = True
+        last_error = None
+
+        async def analyze_frames(self, frames, *, rotations=()):
+            calls.append((sum(len(regions) for _ts, _jpeg, regions in frames), tuple(rotations)))
+            return FaceEventResult(frames_scanned=len(frames))
+
+    worker.faces = _SpyFaces()  # type: ignore[assignment]
+    for camera in ("cam_normal", "cam_close"):
+        body = {
+            "event": "e1",
+            "camera": camera,
+            "personMeta": [_roi(1, 1000, [400, 200, 150, 600], "person")],
+        }
+        await worker._scan_faces(
+            body, {1000: b"\xff\xd8\xff"}, clip_start=0, clip_end=2000, priority_ts=[1000]
+        )
+    assert calls == [(1, ()), (0, (90,))]
+
+
 def test_camera_confidence_threshold_config_parsing_and_validation(tmp_path: Path):
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
@@ -2166,4 +2194,78 @@ def test_camera_confidence_threshold_config_parsing_and_validation(tmp_path: Pat
         prog.device.advertise_ip = "127.0.0.1"
         prog.cameras["cam_bad"] = CameraContextConfig(confidence_threshold=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match=r"cameras\.cam_bad\.confidence_threshold"):
+            prog.resolve_defaults()
+
+
+def test_camera_face_scan_options_config_parsing_and_validation(tmp_path: Path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 127.0.0.1\n"
+        "cameras:\n"
+        "  cam_default:\n"
+        "    name: Hall\n"
+        "  cam_fast:\n"
+        "    face_scan_interval_until_face: 0.5\n"
+        "    face_confirms_person: true\n"
+        "  cam_zero:\n"
+        "    face_scan_interval_until_face: 0\n"
+        "    face_confirms_person: false\n"
+        "  cam_max:\n"
+        "    face_scan_interval_until_face: 1.5\n"
+        "  cam_full_frame:\n"
+        "    face_scan_person_regions: false\n"
+        "  cam_nulls:\n"
+        "    face_scan_interval_until_face: null\n"
+        "    face_confirms_person: null\n"
+        "    face_scan_person_regions: null\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, use_env=False)
+    assert loaded.cameras["cam_default"].face_scan_interval_until_face is None
+    assert loaded.cameras["cam_default"].face_confirms_person is None
+    assert loaded.cameras["cam_default"].face_scan_person_regions is None
+    assert loaded.cameras["cam_fast"].face_scan_interval_until_face == 0.5
+    assert loaded.cameras["cam_fast"].face_confirms_person is True
+    assert loaded.cameras["cam_zero"].face_scan_interval_until_face == 0.0
+    assert loaded.cameras["cam_zero"].face_confirms_person is False
+    assert loaded.cameras["cam_max"].face_scan_interval_until_face == 1.5
+    assert loaded.cameras["cam_full_frame"].face_scan_person_regions is False
+    assert loaded.cameras["cam_nulls"].face_scan_interval_until_face is None
+    assert loaded.cameras["cam_nulls"].face_confirms_person is None
+    assert loaded.cameras["cam_nulls"].face_scan_person_regions is None
+
+    # Existing positional CameraContextConfig arguments must remain compatible.
+    positional = CameraContextConfig("Front", "Near door", [90], 0.4, False)
+    assert positional == CameraContextConfig(
+        name="Front",
+        hint="Near door",
+        face_scan_rotations=[90],
+        confidence_threshold=0.4,
+        substream_discovery=False,
+    )
+    assert positional.face_scan_interval_until_face is None
+    assert positional.face_confirms_person is None
+    assert positional.face_scan_person_regions is None
+
+    # Values > 1.5 s must be rejected explicitly (no silent capping).
+    invalid = [
+        ("face_scan_interval_until_face", -0.1),
+        ("face_scan_interval_until_face", 1.51),
+        ("face_scan_interval_until_face", 2.0),
+        ("face_scan_interval_until_face", True),
+        ("face_scan_interval_until_face", "fast"),
+        ("face_confirms_person", "true"),
+        ("face_confirms_person", "false"),
+        ("face_confirms_person", "maybe"),
+        ("face_confirms_person", 1),
+        ("face_confirms_person", 0),
+        ("face_scan_person_regions", "false"),
+        ("face_scan_person_regions", 0),
+    ]
+    for field_name, bad in invalid:
+        prog = Config(state_dir=tmp_path)
+        prog.device.advertise_ip = "127.0.0.1"
+        prog.cameras["cam_bad"] = CameraContextConfig(**{field_name: bad})  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=rf"cameras\.cam_bad\.{field_name}"):
             prog.resolve_defaults()

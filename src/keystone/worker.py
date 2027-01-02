@@ -1092,6 +1092,49 @@ def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
     ]
 
 
+def caption_detections(body: dict[str, Any]) -> tuple[list[tuple[int, str, float]], bool]:
+    """Return caption detections and whether a restamped ROI was suppressed.
+
+    For AI Port events Protect repeats the thumbnail detections in roiMeta, stamped with the key moment
+    near the end of the event. The subject may have left by then, so at a key moment where Protect
+    repeated a thumbnail detection, skip repeated copies and tracks without a thumbnail while keeping
+    known tracks whose box or confidence changed.
+    """
+    thumbnails = extract_meta_regions(body.get("thumbnailMeta"))
+    rois = extract_meta_regions(body.get("roiMeta"))
+    raw_moments = body.get("keyMoments")
+    if not isinstance(raw_moments, (list, tuple)):
+        raw_moments = [body["keyMoment"]] if "keyMoment" in body else []
+    key_moments = {ts for m in raw_moments if (ts := _meta_integer(m)) is not None}
+
+    thumb_trackers: set[int] = set()
+    thumb_times: dict[tuple[int, tuple[float, ...], float], set[int]] = {}
+    for tracker, ts, coord, _kind, conf in thumbnails:
+        thumb_trackers.add(tracker)
+        thumb_times.setdefault((tracker, tuple(coord), conf), set()).add(ts)
+
+    def _is_repeated(tracker: int, ts: int, coord: list[float], conf: float) -> bool:
+        seen = thumb_times.get((tracker, tuple(coord), conf))
+        return seen is not None and ts not in seen
+
+    restamped = {
+        ts
+        for tracker, ts, coord, _kind, conf in rois
+        if ts in key_moments and _is_repeated(tracker, ts, coord, conf)
+    }
+    detections = [
+        (ts, _meta_object_kind("thumbnailMeta", kind), conf)
+        for _tracker, ts, _coord, kind, conf in thumbnails
+    ]
+    detections.extend(
+        (ts, _meta_object_kind("roiMeta", kind), conf)
+        for tracker, ts, coord, kind, conf in rois
+        if ts not in restamped
+        or (tracker in thumb_trackers and not _is_repeated(tracker, ts, coord, conf))
+    )
+    return detections, bool(restamped)
+
+
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
     """Pick up to two exact-time crops from Protect's detector metadata."""
     return select_caption_evidence(_meta_observations(body), timestamps, max_side)
@@ -1684,6 +1727,11 @@ def _select_detection_frames(
     return chosen if len(chosen) > 1 else []
 
 
+def _strongest_detection_time(regions: Iterable[tuple[int, float]]) -> int | None:
+    best = max(regions, key=lambda item: (item[1], -item[0]), default=None)
+    return best[0] if best else None
+
+
 def select_vlm_timestamps(
     moments: list[int],
     clip_start: int,
@@ -1693,6 +1741,7 @@ def select_vlm_timestamps(
     bracket_ms: int = 1000,
     min_gap_ms: int = 250,
     detections: Sequence[tuple[int, str, float]] = (),
+    anchor_on_detection: bool = False,
     window: tuple[int, int] | None = None,
 ) -> list[int]:
     """Choose up to max_frames chronological timestamps (ms) for VLM motion analysis.
@@ -1710,6 +1759,14 @@ def select_vlm_timestamps(
             return sampled
     if window is not None:
         clip_start, clip_end = window
+    # After ROI suppression a nearby key moment can still miss a brief sighting.
+    detection_anchor = None
+    if anchor_on_detection and max_frames > 1:
+        detection_anchor = _strongest_detection_time(
+            (ts, conf) for ts, _, conf in detections if clip_start <= ts <= clip_end
+        )
+        if detection_anchor is not None:
+            moments = [detection_anchor]
     if not moments:
         moments = [(clip_start + clip_end) // 2]
     if max_frames == 1:
@@ -1742,7 +1799,8 @@ def select_vlm_timestamps(
             shift = raw[-1] - safe_end
             raw = [max(safe_start, t - shift) for t in raw]
         closest_idx = min(range(len(raw)), key=lambda idx: abs(raw[idx] - anchor))
-        raw[closest_idx] = anchor
+        # Apply decode margins to context frames, preserving the exact detection for crops.
+        raw[closest_idx] = detection_anchor if detection_anchor is not None else anchor
         candidates = sorted(raw)
     else:
         candidates = sorted(min(max(t, safe_start), safe_end) for t in moments)
@@ -1789,6 +1847,7 @@ def resolve_caption_moments(
     *,
     max_drift_ms: int = 2000,
     max_frames: int = 3,
+    drop_drifted: bool = False,
 ) -> tuple[list[int], tuple[int, int] | None]:
     """Resolve key-moment anchors and a bounded primary export.
 
@@ -1798,10 +1857,12 @@ def resolve_caption_moments(
     eff_moments = sorted({m for m in moments if start_ms <= m <= end_ms})
     eff_moments = eff_moments or [(start_ms + end_ms) // 2]
     valid = [(ts, conf) for ts, conf in thumb_regions if start_ms <= ts <= end_ms]
-    best_ts = max(valid, key=lambda item: (item[1], -item[0]))[0] if valid else None
-    if best_ts is not None and len(eff_moments) == 1:
-        if min(abs(eff_moments[0] - ts) for ts, _ in valid) > max_drift_ms:
-            eff_moments = [best_ts]
+    best_ts = _strongest_detection_time(valid)
+    if best_ts is not None and (len(eff_moments) == 1 or drop_drifted):
+        eff_moments = [
+            m for m in eff_moments
+            if any(abs(m - ts) <= max_drift_ms for ts, _ in valid)
+        ] or [best_ts]
 
     caption_window_ms = max(1, caption_window_ms)
     if end_ms - start_ms <= caption_window_ms:
@@ -2034,6 +2095,10 @@ class WorkerService:
     def _camera_face_scan_rotations(self, camera_id: str) -> tuple[int, ...]:
         cam = self._lookup_camera_config(camera_id)
         return tuple(cam.face_scan_rotations) if cam and cam.face_scan_rotations else ()
+
+    def _camera_face_scan_person_regions(self, camera_id: str) -> bool:
+        cam = self._lookup_camera_config(camera_id)
+        return cam is None or cam.face_scan_person_regions is not False
 
     def _camera_label(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
@@ -2808,7 +2873,10 @@ class WorkerService:
         if not self.faces_active or not frame_cache or not event_may_contain_people(body):
             return None
         assert self.faces is not None
-        boxes = collect_person_boxes(body, clip_start, clip_end)
+        camera_id = str(body.get("camera") or "")
+        boxes = []
+        if self._camera_face_scan_person_regions(camera_id):
+            boxes = collect_person_boxes(body, clip_start, clip_end)
         ordered: list[int] = []
         for ts in [*priority_ts, *sorted(frame_cache)]:
             if ts in frame_cache and ts not in ordered:
@@ -2819,7 +2887,7 @@ class WorkerService:
         ]
         try:
             return await self.faces.analyze_frames(
-                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+                frames, rotations=self._camera_face_scan_rotations(camera_id)
             )
         except Exception as exc:
             self.faces.last_error = str(exc)
@@ -4785,15 +4853,13 @@ class WorkerService:
         trigger_objects = extract_trigger_objects(body)
         protect_types = event_detection_types(body).union(trigger_objects)
         sample_detections = self.vision.enabled and self._caption_skip_reason(camera_id, protect_types) is None
-        detections = [
-            (ts, _meta_object_kind(source, kind), conf)
-            for source in ("thumbnailMeta", "roiMeta")
-            for _tr, ts, _coord, kind, conf in extract_meta_regions(body.get(source))
-        ]
+        detections, suppressed = caption_detections(body)
+        anchor_on_detection = suppressed and sample_detections
         moments, window = resolve_caption_moments(
             moments, [(ts, conf) for ts, _, conf in detections],
             start_ms, end_ms, self.config.caption_window_ms,
             max_frames=max_frames if sample_detections else 1,
+            drop_drifted=anchor_on_detection,
         )
         is_export = urlsplit(base_media_url).path == _VIDEO_EXPORT_PATH
         if not is_export:
@@ -4832,6 +4898,7 @@ class WorkerService:
         caption_ts = select_vlm_timestamps(
             moments, start_ms, end_ms, max_frames, bracket_ms=bracket_ms,
             detections=detections if sample_detections else (), window=window,
+            anchor_on_detection=anchor_on_detection,
         )
 
         evidence = CaptionEvidence()
@@ -4877,7 +4944,11 @@ class WorkerService:
         )
         cached_frames.update(caption_extras)
         if outside_caption_ts and not caption_extras:
-            chosen = select_vlm_timestamps(moments, clip_start, clip_end, max_frames, bracket_ms=bracket_ms)
+            chosen = select_vlm_timestamps(
+                moments, clip_start, clip_end, max_frames, bracket_ms=bracket_ms,
+                detections=detections if anchor_on_detection else (),
+                anchor_on_detection=anchor_on_detection,
+            )
             for ts in chosen:
                 await index_frame(ts)
             caption_ts = chosen

@@ -2185,8 +2185,16 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
     guard = AsyncMock(return_value=[person])
     monkeypatch.setattr(svc.animal_verifier, "filter", guard)
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
-    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[]))
+    scanned = []
+
+    async def record_scan(_cam, dets, *_args, **_kwargs):
+        scanned[:] = dets  # the analyzer can extend the list later
+        return []
+
+    scan = AsyncMock(side_effect=record_scan)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", scan)
+    package = Detection("package", .8, (700, 700, 100, 100), (.7, .7, .8, .8))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[package]))
     monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
     monkeypatch.setattr(svc, "_emit_smart_event", AsyncMock())
     frames = iter([_make_jpeg("black"), _make_jpeg("white")])
@@ -2209,7 +2217,11 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
         assert [call.args[1] for call in guard.await_args_list] == [[person, animal], [person, animal]]
     else:
         guard.assert_not_awaited()
-    assert baseline.call_args.args[0] == update.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
+    assert baseline.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
+    assert update.call_args.args[0] == [*baseline.call_args.args[0], package]
+    # The face scan previews the same frame that the tracker then receives.
+    assert (scanned, scan.await_args.args[2]) == update.call_args.args
+    assert {**scan.await_args.kwargs, "faces": []} == update.call_args.kwargs
 
 
 def test_motion_video_keeps_whole_keyframe_groups_and_rejects_clock_jumps(monkeypatch):
@@ -4559,6 +4571,7 @@ async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, m
             stderr.feed_eof()
             return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
         assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+        assert "-allowed_media_types" not in args
         assert args[args.index("-i") + 1] == "pipe:0"
         return await launch(*args, **kwargs)
 
@@ -5579,7 +5592,7 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     svc.config.aiport.audio_vad_enabled = True
     cam.ui_source = {"ip": "192.0.2.10", "port": 7447, "uri": "stream"}
     relay = cam.relay = svc._create_camera_relay(cam)
-    assert not relay.active_channels and not relay._should_transcode_audio()
+    assert not relay.active_channels and not relay._should_include_audio()
     proc = SimpleNamespace(returncode=None, terminate=Mock())
     relay._proc = proc
     relay._stopped = False
@@ -5587,13 +5600,13 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     try:
         cam.enabled_audio_types.add("alrmSpeak")
         await svc._sync_audio_vad(cam)
-        assert relay._should_transcode_audio()
+        assert relay._should_include_audio()
         proc.terminate.assert_called_once()
         assert cam.audio_vad_task is not None
 
         cam.enabled_audio_types.clear()
         await svc._sync_audio_vad(cam)
-        assert not relay._should_transcode_audio() and cam.audio_vad_task is None
+        assert not relay._should_include_audio() and cam.audio_vad_task is None
         proc.terminate.assert_called_once()
     finally:
         await svc._stop_audio_vad(cam)
@@ -5624,6 +5637,7 @@ async def test_audio_vad_retries_immediately_on_planned_relay_audio_upgrade(tmp_
             "-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0",
         )
         assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+        assert "-allowed_media_types" not in args
         launches += 1
         stdout = asyncio.StreamReader()
         stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False)
@@ -6544,6 +6558,10 @@ def _assert_rtsp_input(args, url):
     assert args.count("-i") == args.count("-protocol_whitelist") == args.count("-rtsp_transport") == 1
     assert args[i + 1] == url
     assert args.index("-protocol_whitelist") < i and args.index("-rtsp_transport") < i
+    assert args.count("-allowed_media_types") == 1
+    media = args.index("-allowed_media_types")
+    assert args.index("-protocol_whitelist") < media < args.index("-rtsp_transport")
+    assert args[media + 1] == "video+audio"
     assert args[args.index("-rtsp_transport") + 1] == "tcp"
     protocols = args[args.index("-protocol_whitelist") + 1].split(",")
     assert set(protocols) == {"rtsp", "rtsps", "rtp", "rtcp", "srtp", "tcp", "udp", "tls"}
@@ -6575,6 +6593,7 @@ def test_analyzer_flv_pipe_input_options(shared):
         ffmpeg_path="ffmpeg", stream_url="pipe:0", detect_fps=1, analyze_max_width=640, stdin_flv=shared,
     )
     assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+    assert "-allowed_media_types" not in args
     assert args[args.index("-i") + 1] == "pipe:0"
 
 

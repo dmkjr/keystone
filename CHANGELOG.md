@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.32
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.32)
+
+Keystone remembers when you mark two profiles as different people, even after a rename. <!-- refs: 50eb9d3 -->
+
+### Features
+
+- Undo a decision for a specific pair and see confidence percentages beside long names on pending and learned photos. [`50eb9d3`](https://github.com/seeARMS/keystone/commit/50eb9d32f3441c98fe148ed22e7b297016a64494)
+
 ## 0.1.31
 
 2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.31)

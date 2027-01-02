@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.29
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.29)
+
+Changelog for pending face matches and camera updates <!-- refs: 9d26d7e -->
+
+### Features
+
+- Recheck pending faces at startup and after gallery or automatic naming changes, then show confident matches on the original events and in People. [`9d26d7e`](https://github.com/seeARMS/keystone/commit/9d26d7ee7d5f038313898b0011e47262bdcba3ff)
+
 ## 0.1.28
 
 2027-01-01 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.28)

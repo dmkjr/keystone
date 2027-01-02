@@ -141,7 +141,8 @@ def _cmd_trust(args: argparse.Namespace) -> int:
         channels.append(("api", PROTECT_API_PORT, api_pin))
     for channel, port, explicit in channels:
         pin = cfg.state_dir / f"controller-{channel}-{_pin_slug(cfg.controller.host)}.sha256"
-        revision = _pin_revision(pin) if args.pin else None
+        legacy = cfg.state_dir / f"controller-{channel}.sha256"
+        revision = (_pin_revision(pin), _pin_revision(legacy)) if args.pin else None
         der = fetch_peer_certificate_der(cfg.controller.host, port)
         fp = cert_fingerprint_sha256(der)
         print(f"{channel} ({cfg.controller.host}:{port}) SHA-256: {fp}")
@@ -156,7 +157,7 @@ def _cmd_trust(args: argparse.Namespace) -> int:
         if args.pin:
             cfg.state_dir.mkdir(parents=True, exist_ok=True)
             with pin_write_lock(cfg.state_dir):
-                if _pin_revision(pin) != revision:
+                if pin.is_symlink() or (_pin_revision(pin), _pin_revision(legacy)) != revision:
                     print(f"ERROR: {channel} pin changed during inspection. Retry.", file=sys.stderr)
                     return 1
                 pin.write_text(fp + "\n", encoding="ascii")

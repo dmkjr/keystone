@@ -224,7 +224,17 @@ def test_legacy_probe_cannot_undo_recovery(recovery, monkeypatch, capsys):
 def test_configured_pin_still_overrides_stored_pin(recovery, tmp_path):
     _, pin, _ = recovery
     load_or_pin_fingerprint(tmp_path, "search", "192.0.2.10", 8443, configured_fingerprint=NEW)
-    assert pin.read_text() == NEW + "\n"
+    assert (tmp_path / "controller-search-192.0.2.10.sha256").read_text() == NEW + "\n"
+    assert pin.read_text() == OLD + "\n"
+
+
+def test_recover_prefers_host_pin(recovery, tmp_path):
+    cmd, _, _ = recovery
+    pin = tmp_path / "controller-search-192.0.2.10.sha256"
+    pin.write_text(OLD + "\n")
+    before = snapshot(tmp_path)
+    assert main([*cmd, "search", *APPROVE]) == 0
+    assert_only_pin_changed(before, pin)
 
 
 @pytest.mark.parametrize("host", [False, 123, [], "   "])

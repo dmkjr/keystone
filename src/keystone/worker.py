@@ -2001,6 +2001,7 @@ class WorkerService:
         self.event_clips = event_clips
         self.on_indexed_delivery = on_indexed_delivery
         self.trainer = trainer
+        self._scene_slots = asyncio.Semaphore(2)
         self.wildlife = WildlifeClassifier(embedder, vocab)
         animals = config.animal_reid
         self.animal_reid = AnimalShadow(config) if animals.enabled is True or animals.shadow is True else None
@@ -4098,6 +4099,27 @@ class WorkerService:
                 # Finish this worker's one optional write outside the Protect callback deadline.
                 await self._await_frame_write(job)
                 del job
+
+    async def training_scene(self, site: str, camera: str, captured: int) -> bytes | None:
+        """Read a single still at the saved crop time, without retaining the recording."""
+        token = _JOB_SITE.set(site or None)
+        try:
+            query = urlencode({
+                "camera": camera, "start": captured - 1000, "end": captured + 1000,
+                "format": "mp4", "mute": "true", "createEvent": "false",
+            })
+            url = self._resolve_controller_url(f"{_VIDEO_EXPORT_PATH}?{query}")
+            async with asyncio.timeout(12), self._scene_slots:
+                clip = await self._fetch_bytes(url)
+                if not clip or getattr(clip, "lead_s", 0.0) < -1.0:
+                    return None
+                frame = await self._extract_frame(clip, 1.0, max_side=1600)
+                return None if isinstance(frame, _EndOfClipFrame) else frame
+        except (aiohttp.ClientError, OSError, RuntimeError, ValueError) as exc:
+            LOG.debug("Training scene unavailable (%s)", type(exc).__name__)
+            return None
+        finally:
+            _JOB_SITE.reset(token)
 
     async def _fetch_bytes(self, url: str) -> bytes:
         data, headers = await self._fetch_media(url)

@@ -290,7 +290,7 @@ export function TrainingModel({ model, ctx, view: asked = "new" }: { model: Mode
   }, [model.classes])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || !selected.size || ctx.busy) return
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || !selected.size || ctx.busy) return
       if (event.target instanceof HTMLElement && event.target.closest("input:not([type=range]), textarea, select")) return
       if (event.key === "Escape") return queue.clear()
       const cls = choices.find((c) => c.key === event.key)

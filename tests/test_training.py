@@ -1,6 +1,7 @@
 """Teaching Keystone: learning, storage, live naming and dashboard access."""
 
 import asyncio
+import base64
 import io
 import json
 import threading
@@ -10,7 +11,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from keystone.config import Config
+from keystone.config import Config, SiteConfig
 from keystone.face import FaceDetection, FaceMatch
 from keystone.training import MIN_PHOTOS, Observation, Trainer
 from keystone.training_model import THRESHOLDS, Classifier, fit, held_out, report
@@ -446,6 +447,7 @@ async def test_every_route_needs_the_token(trainer, config):
     async with TestClient(TestServer(app)) as client:
         assert (await client.get("/api/training", headers=TOKEN)).status == 200
         for method, url in (("get", "/api/training"), ("get", "/api/training/photos"), ("get", "/api/training/matches"),
+                            ("get", "/api/training/scene"),
                             ("post", "/api/training"), ("post", "/api/training/photos")):
             assert (await client.request(method, url)).status == 401
             # Repeated wrong tokens reach the shared lockout, which also refuses.
@@ -453,6 +455,35 @@ async def test_every_route_needs_the_token(trainer, config):
             # Plain HTTP through a proxy would expose the token and the photos.
             forwarded = TOKEN | {"X-Forwarded-For": "192.0.2.9"}
             assert (await client.request(method, url, headers=forwarded)).status == 403
+
+
+async def test_scene_lookup_uses_stored_camera_time_and_model_scope(trainer, config):
+    config.sites["yard"] = SiteConfig(id="yard")
+    local, _ = model(trainer)
+    remote, _ = model(trainer, site="yard")
+    _, sample = add(trainer, "truck", 2, site="yard")
+    frame = jpeg(size=(640, 360))
+    requests = []
+
+    async def provide(site, camera, captured):
+        requests.append((site, camera, captured))
+        return frame
+
+    app = create_status_app(dict, list, config=config, trainer=trainer, training_scene=provide)
+    async with TestClient(TestServer(app)) as client:
+        async def scene(key):
+            response = await client.get("/api/training/scene", headers=TOKEN, params={
+                "model": key, "id": sample, "camera": "unrelated", "site": "", "captured": "123",
+            })
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            return (await response.json())["scene"]
+
+        assert await scene(local) is None
+        assert await scene("") is None
+        assert await scene(remote) == "data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii")
+        config.sites.clear()
+        assert await scene(remote) is None
+        assert requests == [("yard", "cam", 600_000)]
 
 
 async def test_teaching_roundtrip(trainer, config):

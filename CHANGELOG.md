@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.31
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.31)
+
+Pending faces are checked again in the background when Keystone starts with a new face model. <!-- refs: 815fc8d -->
+
+### Fixes
+
+- Keep original photos, reviewer decisions and the existing naming threshold. Photos with multiple faces or no clear face stay in review. [`815fc8d`](https://github.com/seeARMS/keystone/commit/815fc8d3afec2858ba3dd418faa77023131067cc)
+
 ## 0.1.30
 
 2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.30)

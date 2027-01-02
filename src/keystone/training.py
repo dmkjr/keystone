@@ -610,6 +610,13 @@ class Trainer:
                 self.recheck_faces()
 
     def recheck_faces(self) -> None:
+        """A failed backlog pass must not turn a completed gallery change into a failed request."""
+        try:
+            self._recheck_faces()
+        except Exception as exc:
+            self._failed("face recheck", exc)
+
+    def _recheck_faces(self) -> None:
         """Apply live naming rules to saved embeddings without promoting guesses to references."""
         if self.faces is None or not self.faces.ready:
             return

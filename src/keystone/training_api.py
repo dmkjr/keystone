@@ -130,6 +130,7 @@ def register_training_routes(
         "keepLearned": lambda d: trainer.keep_learned(_ids(d["ids"])),
         "undoLearned": lambda d: trainer.undo_learned(_ids(d["ids"])),
         "notPerson": lambda d: trainer.not_person(d["person"], d["event"]),
+        "differentPeople": lambda d: trainer.different_people(d["a"], d["b"], d["different"]),
         "mergePeople": lambda d: confirmed(d, lambda: trainer.merge_people(d["person"], d["name"])),
         "deletePersonPhoto": lambda d: trainer.delete_person_photo(d["person"], d["file"]),
         "deletePerson": lambda d: confirmed(d, lambda: trainer.delete_person(d["person"])),

@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS matches(
  name TEXT NOT NULL, similarity REAL NOT NULL, margin REAL NOT NULL, frames INTEGER NOT NULL,
  captured INTEGER NOT NULL, created INTEGER NOT NULL, sure REAL NOT NULL DEFAULT 0,
  encoder TEXT NOT NULL DEFAULT '', vector BLOB, UNIQUE(site, event, name));
+CREATE TABLE IF NOT EXISTS distinct_people(
+ a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a,b), CHECK(a<b));
 CREATE TABLE IF NOT EXISTS options(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS learned(
  file TEXT PRIMARY KEY, person TEXT NOT NULL, camera TEXT NOT NULL, event TEXT NOT NULL,
@@ -212,8 +214,29 @@ class TrainingStore:
             row = db.execute("SELECT seq FROM sqlite_sequence WHERE name='matches'").fetchone()
             return row[0] if row else 0
 
+    def distinct_people(self) -> set[tuple[str, str]]:
+        with self.transaction() as db:
+            return {(r["a"], r["b"]) for r in db.execute("SELECT a,b FROM distinct_people")}
+
+    def set_distinct(self, a: str, b: str, different: bool) -> None:
+        with self.transaction() as db:
+            if different:
+                db.execute("INSERT OR IGNORE INTO distinct_people VALUES(?,?)", (a, b))
+            else:
+                db.execute("DELETE FROM distinct_people WHERE a=? AND b=?", (a, b))
+
+    def forget_distinctions(self, name: str) -> None:
+        with self.transaction() as db:
+            db.execute("DELETE FROM distinct_people WHERE a=? OR b=?", (name, name))
+
     def rename_matches(self, old: str, new: str) -> None:
         with self.transaction() as db:
+            pairs = db.execute("SELECT a,b FROM distinct_people WHERE a=? OR b=?", (old, old)).fetchall()
+            db.execute("DELETE FROM distinct_people WHERE a=? OR b=?", (old, old))
+            for a, b in pairs:
+                other = b if a == old else a
+                if other != new:
+                    db.execute("INSERT OR IGNORE INTO distinct_people VALUES(?,?)", sorted((new, other)))
             db.execute("UPDATE OR REPLACE matches SET name=? WHERE name=?", (new, old))
             db.execute("UPDATE learned SET person=? WHERE person=?", (new, old))
             db.execute("UPDATE OR REPLACE corrections SET person=? WHERE person=?", (new, old))

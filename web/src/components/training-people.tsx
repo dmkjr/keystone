@@ -15,6 +15,15 @@ const reasons: Record<string, string> = {
   small: "Face too small", low_score: "Face unclear", pending: "Checking",
 }
 
+function FaceCaption({ label, chance }: { label: string; chance: number }) {
+  return (
+    <span className="flex items-baseline justify-between gap-1.5 text-xs font-medium">
+      <span className="min-w-0 wrap-anywhere">{label}</span>
+      <span className="shrink-0 font-mono font-normal text-muted-foreground tabular">{percent(chance)}</span>
+    </span>
+  )
+}
+
 function Lookalikes({ ctx }: { ctx: TrainingContext }) {
   const [choice, setChoice] = useState<{ from: string; to: string } | null>(null)
   const { alike } = ctx.overview.people
@@ -40,8 +49,11 @@ function Lookalikes({ ctx }: { ctx: TrainingContext }) {
                 </>
               ) : (
                 <>
-                  <Button size="sm" variant="outline" onClick={() => setChoice({ from: b, to: a })}>Merge as {a}</Button>
-                  <Button size="sm" variant="outline" onClick={() => setChoice({ from: a, to: b })}>Merge as {b}</Button>
+                  <Button size="sm" disabled={ctx.busy} onClick={() => void ctx.act({
+                    action: "differentPeople", a, b, different: true,
+                  })}>Different people</Button>
+                  <Button size="sm" variant="outline" disabled={ctx.busy} onClick={() => setChoice({ from: b, to: a })}>Merge as {a}</Button>
+                  <Button size="sm" variant="outline" disabled={ctx.busy} onClick={() => setChoice({ from: a, to: b })}>Merge as {b}</Button>
                 </>
               )}
             </div>
@@ -120,9 +132,7 @@ function LearnedPhotos({ ctx }: { ctx: TrainingContext }) {
         Photos Keystone added by itself. If one shows someone else, pick it and choose Wrong person.
       </p>
       <PhotoGrid queue={queue} cameraName={ctx.cameraName} caption={(photo) => (
-        <span className="block truncate text-xs font-medium">
-          {photo.name} <span className="font-mono font-normal text-muted-foreground tabular">{percent(photo.sure ?? 0)}</span>
-        </span>
+        <FaceCaption label={photo.name ?? "Unknown"} chance={photo.sure ?? 0} />
       )} empty={
         <Empty className="border bg-card">
           <EmptyHeader>
@@ -249,7 +259,7 @@ export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingC
   const [name, setName] = useState("")
   const [note, setNote] = useState<string | null>(null)
   const { overview, act } = ctx
-  const { people, ready } = overview.people
+  const { people, ready, different = [] } = overview.people
   // Training can resolve unselected faces anywhere in the queue and change the remaining guesses.
   const refreshKey = JSON.stringify([known, learned, ready, overview.auto.on, overview.auto.sure, people])
   const queue = usePhotos(ctx.token, "", ctx.setError, refreshKey)
@@ -273,10 +283,7 @@ export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingC
     const guess = faceGuess(photo)
     if (!guess) return <span className="block text-xs font-medium text-muted-foreground">Unknown</span>
     return (
-      <span className="block truncate text-xs font-medium">
-        {guess.sure ? guess.name : `Maybe ${guess.name}`}{" "}
-        <span className="font-mono font-normal text-muted-foreground tabular">{percent(guess.chance ?? guess.score)}</span>
-      </span>
+      <FaceCaption label={guess.sure ? guess.name : `Maybe ${guess.name}`} chance={guess.chance ?? guess.score} />
     )
   }
 
@@ -352,6 +359,18 @@ export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingC
               onChange={(event) => setName(event.target.value)} className="w-56" />
             <Button type="submit" variant="outline" disabled={!name.trim()}>Add person</Button>
           </form>
+          {different.length > 0 && (
+            <details className="rounded-lg border bg-card px-4 py-3 text-sm">
+              <summary className="cursor-pointer font-medium">People kept separate ({different.length})</summary>
+              {different.map(({ a, b }) => (
+                <div key={`${a}/${b}`} className="mt-2 flex items-center justify-between gap-3">
+                  <span className="min-w-0 wrap-anywhere">{a} and {b}</span>
+                  <Button variant="outline" size="sm" disabled={ctx.busy} aria-label={`Undo keeping ${a} and ${b} separate`}
+                    onClick={() => void act({ action: "differentPeople", a, b, different: false })}>Undo</Button>
+                </div>
+              ))}
+            </details>
+          )}
           {people.length > 0 && (
             <ul className="divide-y overflow-hidden rounded-lg border bg-card">
               {people.map((p) => (

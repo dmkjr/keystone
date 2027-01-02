@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.34
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.34)
+
+Label photos as you review them and reuse them across compatible models at the same site. <!-- refs: a7ec588 -->
+
+### Features
+
+- Linking photos preserves each model’s existing decisions. Confirmed changes can trigger automatic retraining. [`a7ec588`](https://github.com/seeARMS/keystone/commit/a7ec588f68a3f8c675f64943ea1d8d0ba75d9fb9)
+
 ## 0.1.33
 
 2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.33)

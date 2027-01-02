@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 from keystone.config import Config, FacesConfig
-from keystone.face import DetectedFace, FaceDetection, FaceGallery
+from keystone.face import DetectedFace, FaceAnalyzer, FaceDetection, FaceGallery
 from keystone.face_confidence import Confidence, fit
 from keystone.training import Trainer
 from keystone.training_store import TrainingStore, pack
@@ -35,6 +35,7 @@ def shot(person, number):
 
 class ColorAnalyzer:
     model_id, ready = "faces", True
+    detect_and_embed = FaceAnalyzer.detect_and_embed
 
     def detect(self, _image, **_):
         return [FaceDetection(np.array([20.0, 20.0, 200.0, 200.0]), 0.9, np.zeros((5, 2)), FRAME[0], FRAME[1])]
@@ -277,6 +278,53 @@ async def test_confirming_faces_revisits_older_events_without_teaching_from_gues
     assert (match["event"], match["name"], match["frames"]) == ("older", "Pat", 1)
     assert match["sure"] >= 0.8
     assert len(gallery.confirmed["Pat"].templates) == 3 and not learned_files(root, "Pat")
+
+
+async def test_refresh_keeps_ambiguous_crops_and_respects_concurrent_dismissal(household, monkeypatch):
+    trainer, gallery, _root = household
+    base = dict(site="", camera="cam", tracker=0, kind="face", captured=123, encoder="old",
+                vector=np.zeros(128), photo=shot(1, 9))
+    ambiguous, dismissed = trainer.store.add_samples([dict(base, event="pair"), dict(base, event="single", captured=124)])
+    detect = gallery.analyzer.detect
+
+    def detect_during_review(image, **kwargs):
+        found = detect(image, **kwargs)
+        if not trainer.store.sample_rows([dismissed])[0]["dismissed"]:
+            trainer.store.dismiss([dismissed], kind="face")
+            return found
+        return found + detect(image, **kwargs)
+
+    monkeypatch.setattr(gallery.analyzer, "detect", detect_during_review)
+    await trainer.refresh_faces()
+    assert [r["id"] for r in trainer.store.faces()] == [ambiguous]
+    assert all(r["encoder"] == "old" for r in trainer.store.sample_rows([ambiguous, dismissed]))
+    assert not trainer.store.matches(0, 10)
+
+
+async def test_model_change_refreshes_only_pending_local_faces_and_rechecks_them(household):
+    trainer, gallery, _root = household
+    base = dict(site="", camera="cam", tracker=0, kind="face", captured=123, encoder="old",
+                vector=np.zeros(128), photo=shot(1, 9))
+    ids = trainer.store.add_samples([
+        dict(base, event="broken", photo=b"invalid"), dict(base, event="known"),
+        dict(base, event="unknown", photo=shot(4, 9)), dict(base, event="other", site="other"),
+        dict(base, event="dismissed"), dict(base, event="current", encoder="faces", vector=look(4, 9)),
+    ])
+    trainer.store.dismiss([ids[4]], kind="face")
+    await trainer.refresh_faces()
+    rows = {r["event"]: r for r in trainer.store.sample_rows(ids)}
+    assert {k for k, r in rows.items() if r["encoder"] == "old"} == {"broken", "other", "dismissed"}
+    assert rows["current"]["vector"] == pack(look(4, 9))
+    assert rows["unknown"]["vector"] == pack(look(4, 9))
+    assert rows["known"]["dismissed"] and rows["known"]["photo"] == base["photo"]
+    assert [m["event"] for m in trainer.store.matches(0, 10)] == ["known"]
+    assert {r["id"] for r in trainer.store.faces()} == {ids[0], ids[2], ids[5]}
+    assert trainer.store.auto()["sure"] == 0.8
+    gallery.analyzer.model_id = "newer"
+    trainer.set_auto({"on": False})
+    await trainer.refresh_faces()
+    assert {r["encoder"] for r in trainer.store.faces()} == {"old", "newer"}
+    assert not trainer.store.sample_rows([ids[5]])[0]["dismissed"]
 
 
 def test_recheck_respects_settings_and_only_resolves_eligible_local_samples(household):

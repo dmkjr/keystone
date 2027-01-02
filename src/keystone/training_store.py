@@ -433,6 +433,15 @@ class TrainingStore:
     def photos(self, ids: Sequence[str]) -> dict[str, bytes]:
         return {row["id"]: row["photo"] for row in self.sample_rows(ids)}
 
+    def refresh_face_vectors(self, encoder: str, vectors: Sequence[tuple[str, str, np.ndarray]]) -> int:
+        """A reviewer may have acted while the face model was running."""
+        with self.transaction() as db:
+            return db.executemany(
+                "UPDATE samples SET encoder=?,vector=? WHERE id=? AND encoder=? "
+                "AND site='' AND kind='face' AND dismissed=0",
+                [(encoder, pack(vector), key, old) for key, old, vector in vectors],
+            ).rowcount
+
     def update_vectors(self, encoder: str, vectors: dict[str, Any]) -> None:
         with self.transaction() as db:
             db.executemany(

@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS corrections(
  encoder TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(person, event));
 """
 _ADDED_COLUMNS = {
+    "models": {"auto_train": "INTEGER NOT NULL DEFAULT 1", "pending": "INTEGER", "train_failed": "INTEGER DEFAULT 0"},
     "matches": {"sure": "REAL NOT NULL DEFAULT 0", "encoder": "TEXT NOT NULL DEFAULT ''", "vector": "BLOB"},
 }
 
@@ -383,6 +384,31 @@ class TrainingStore:
             self._model(db, key)
             db.execute("DELETE FROM models WHERE id=?", (key,))
 
+    @staticmethod
+    def _changed(db: sqlite3.Connection, model: str) -> None:
+        db.execute("UPDATE models SET pending=?, train_failed=0 WHERE id=?", (time.time_ns(), model))
+
+    def set_auto_train(self, model: Any, enabled: Any) -> None:
+        if type(enabled) is not bool:
+            raise ValueError("Choose whether to train automatically")
+        with self.transaction() as db:
+            self._model(db, model)
+            db.execute("UPDATE models SET auto_train=? WHERE id=?", (enabled, model))
+            if enabled:
+                self._changed(db, model)
+
+    def due_models(self, before: int) -> list[tuple[str, int]]:
+        with self.transaction() as db:
+            return [(r["id"], r["pending"]) for r in db.execute(
+                "SELECT id,pending FROM models WHERE auto_train=1 AND mode!='off' AND pending<=? ORDER BY pending",
+                (before,),
+            )]
+
+    def finish_pending(self, model: str, pending: int, *, failed: bool) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE models SET pending=NULL, train_failed=? "
+                       "WHERE id=? AND pending=? AND auto_train=1 AND mode!='off'", (failed, model, pending))
+
     def add_class(self, model: Any, name: Any) -> None:
         name = clean_name(name)
         with self.transaction() as db:
@@ -394,6 +420,7 @@ class TrainingStore:
             if count >= MAX_CLASSES:
                 raise ValueError(f"A model can have up to {MAX_CLASSES} names")
             db.execute("INSERT INTO classes VALUES(?,?,?,0,?)", (uuid4().hex, model, name, (last or 0) + 1))
+            self._changed(db, model)
 
     def rename_class(self, model: Any, key: Any, name: Any) -> None:
         name = clean_name(name)
@@ -412,25 +439,44 @@ class TrainingStore:
             db.execute("UPDATE models SET version=NULL, threshold=NULL WHERE id=?", (model,))
             db.execute("DELETE FROM versions WHERE model=?", (model,))
             db.execute("DELETE FROM guesses WHERE model=?", (model,))
+            self._changed(db, model)
 
-    def label(self, model: Any, ids: Sequence[str], cls: Any) -> None:
+    def label(self, model: Any, ids: Sequence[str], cls: Any, *, source: str | None = None) -> None:
         """Assign photos to a class. ``None`` clears the label, ``"skip"`` hides an unusable photo."""
         with self.transaction() as db:
             row = self._model(db, model)
+            marks = ",".join("?" for _ in ids)
+            existing = dict(db.execute(
+                f"SELECT sample,class FROM labels WHERE model=? AND sample IN ({marks})", (model, *ids)
+            ))
+            if source is not None:
+                origin = self._model(db, source)
+                if source == model or origin["site"] != row["site"] or origin["kind"] != row["kind"]:
+                    raise ValueError("Choose another model of the same type at this site")
+                if cls in (None, "skip"):
+                    raise ValueError("Choose a destination label")
+                if any(value != cls for value in existing.values()):
+                    raise ValueError("A photo already has a different label or was skipped there. Review it in that model.")
             if cls is None:
                 db.executemany("DELETE FROM labels WHERE model=? AND sample=?", [(model, i) for i in ids])
+                if any(existing.values()):
+                    self._changed(db, model)
                 return
             if cls != "skip" and not db.execute(
                 "SELECT 1 FROM classes WHERE id=? AND model=?", (cls, model)
             ).fetchone():
                 raise ValueError("This name no longer exists")
+            target = None if cls == "skip" else cls
+            ids = [i for i in ids if i not in existing or existing[i] != target]
             for sample in ids:
                 # Never mix sites or object types in one model.
                 if not db.execute(
                     "INSERT OR REPLACE INTO labels SELECT ?,id,?,? FROM samples WHERE id=? AND site=? AND kind=?",
-                    (model, None if cls == "skip" else cls, int(time.time()), sample, row["site"], row["kind"]),
+                    (model, target, int(time.time()), sample, row["site"], row["kind"]),
                 ).rowcount:
                     raise ValueError("A photo is no longer available. Refresh and try again")
+            if ids and (target or any(existing.values())):
+                self._changed(db, model)
             if db.execute("SELECT count(*) FROM labels WHERE model=?", (model,)).fetchone()[0] > MAX_LABELS:
                 raise ValueError(f"A model can use up to {MAX_LABELS} photos")
 
@@ -490,11 +536,16 @@ class TrainingStore:
                 [(encoder, pack(v), i) for i, v in vectors.items()],
             )
 
-    def save_version(self, model: Any, encoder: str, weights: bytes, report: dict[str, Any], keep: int = 5) -> str:
+    def save_version(
+        self, model: Any, encoder: str, weights: bytes, report: dict[str, Any], keep: int = 5,
+        *, pending: int | None, automatic: bool,
+    ) -> str:
         key = uuid4().hex
         classes = {c["id"] for c in report["curve"][0]["classes"]}
         with self.transaction() as db:
-            self._model(db, model)
+            row = self._model(db, model)
+            if row["pending"] != pending or (automatic and (not row["auto_train"] or row["mode"] == "off")):
+                raise ValueError("Training settings or photos changed")
             current = {r["id"] for r in db.execute("SELECT id FROM classes WHERE model=?", (model,))}
             if not classes <= current:
                 raise ValueError("The names changed while training. Train again")
@@ -502,7 +553,9 @@ class TrainingStore:
                 "INSERT INTO versions VALUES(?,?,?,?,?,?)",
                 (key, model, int(time.time()), encoder, weights, json.dumps(report)),
             )
-            db.execute("UPDATE models SET version=?, threshold=? WHERE id=?", (key, report["threshold"], model))
+            threshold = row["threshold"] if automatic and row["threshold"] is not None else report["threshold"]
+            db.execute("UPDATE models SET version=?, threshold=?, pending=NULL, train_failed=0 WHERE id=?",
+                       (key, threshold, model))
             db.execute(
                 "DELETE FROM versions WHERE model=? AND id NOT IN "
                 "(SELECT id FROM versions WHERE model=? ORDER BY created DESC, rowid DESC LIMIT ?)",
@@ -516,7 +569,7 @@ class TrainingStore:
             if row is None:
                 raise ValueError("This version no longer exists")
             db.execute(
-                "UPDATE models SET version=?, threshold=? WHERE id=?",
+                "UPDATE models SET version=?, threshold=?, pending=NULL, train_failed=0 WHERE id=?",
                 (version, json.loads(row["report"])["threshold"], model),
             )
 
@@ -588,6 +641,8 @@ class TrainingStore:
                 ).fetchone()
                 models.append({
                     "id": m["id"], "site": m["site"], "name": m["name"], "kind": m["kind"], "mode": m["mode"],
+                    "autoTrain": bool(m["auto_train"]), "pendingTraining": m["pending"] is not None,
+                    "trainFailed": bool(m["train_failed"]),
                     "threshold": m["threshold"], "version": m["version"], "classes": classes, "versions": versions,
                     "waiting": counts.get((m["site"], m["kind"]), 0) - reviewed[0], "lastLabelled": reviewed[1],
                 })

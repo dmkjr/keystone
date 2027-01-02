@@ -28,6 +28,9 @@ export type Model = {
   name: string
   kind: Kind
   mode: Mode
+  autoTrain: boolean
+  pendingTraining: boolean
+  trainFailed: boolean
   threshold: number | null
   version: string | null
   classes: TrainingClass[]

@@ -31,7 +31,13 @@ Training stores crops of people, faces, vehicles, animals and packages. Only som
 1. Select **New model**. Choose what it looks at, then list the names to learn, such as `Pool truck` and `Mail van`.
 2. Under **To review**, select photos of the same thing and choose its name. Shift-click selects a range, and **Find similar** brings matching photos forward. Number keys work too.
 3. Put photos of other things under **Something else**. This is what stops a model from naming every truck as yours.
-4. Select **Train** once each name has at least 5 photos from 3 separate visits. Around 25 photos per name, in different light and from different cameras, works noticeably better.
+4. Leave **Train automatically** on or select **Train** once each name has at least 5 photos from 3 separate visits. Around 25 photos per name, in different light and from different cameras, works noticeably better.
+
+Use **+ Add label** at the top of any custom model or beside the selected photos. For example, add `USPS` to a vehicle model, then select the mail vans and choose **USPS**. Each new label needs its own examples before the next training run.
+
+To reuse photos, select them and choose **Link to model**. Pick a second model and a label, then select **Link photos**. Both models must use the same site and type, such as two vehicle models. The photos stay in the original model. Each model keeps its own labels. If the destination already has a different label or you skipped a photo there, review it there first.
+
+Automatic training runs after a short pause in confirmed changes, including linked photos and uploads. Keystone refreshes the guesses under **To review**. A guess only becomes a training example when you confirm it. Automatic training keeps the current mode and confidence setting. **Off** models wait until you choose **Trial** or **Live**.
 
 Choose **Enlarge photo** in the upper left of a training photo to see the full scene from Protect at the time of capture. Switch between **Full scene** and **Training photo**, or zoom in and scroll to inspect details. Closing the preview keeps your selection. For uploads and expired recordings, only the saved photo is available.
 

@@ -6,6 +6,7 @@ import type { TrainingContext } from "@/components/training"
 import { SoftBadge } from "@/components/status"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { Switch } from "@/components/ui/switch"
 import { Input } from "@/components/ui/input"
 import { fmtShortDateTime } from "@/lib/format"
 import {
@@ -144,18 +145,11 @@ function Results({ model, version, ctx, onReviewMistakes }: {
   )
 }
 
-function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: TrainingContext; onReviewMistakes: () => void }) {
+type ModelProps = { model: Model; ctx: TrainingContext }
+
+function AddLabel({ model, ctx }: ModelProps) {
   const [adding, setAdding] = useState(false)
   const [name, setName] = useState("")
-  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null)
-  const [removing, setRemoving] = useState<string | null>(null)
-  const { overview } = ctx
-  const version = activeVersion(model)
-  const blocked = blockers(model, overview)
-  const training = overview.training === model.id || ctx.pending === "train"
-  const stale = version && version.encoder !== overview.encoder
-  const changed = changedSinceTraining(model)
-
   async function add(event: FormEvent) {
     event.preventDefault()
     if (await ctx.act({ action: "addClass", model: model.id, name })) {
@@ -163,6 +157,87 @@ function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: Train
       setAdding(false)
     }
   }
+
+  if (model.classes.length > ctx.overview.maxClasses) return null
+  if (!adding) return <Button size="sm" variant="outline" onClick={() => setAdding(true)}>+ Add label</Button>
+  return (
+    <form onSubmit={(event) => void add(event)} className="flex max-w-full items-center gap-1.5">
+      <Input aria-label="New label" placeholder="New label" className="min-w-0 w-36" autoFocus maxLength={60}
+        value={name} onChange={(event) => setName(event.target.value)} />
+      <Button type="submit" size="sm" disabled={ctx.busy || !name.trim()}>Add</Button>
+      <Button type="button" size="sm" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
+    </form>
+  )
+}
+
+function LinkPhotos({ model, ctx, ids }: ModelProps & { ids: string[] }) {
+  const [open, setOpen] = useState(false)
+  const [target, setTarget] = useState("")
+  const [label, setLabel] = useState("")
+  const [saved, setSaved] = useState("")
+  if (!open) return (
+    <>
+      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>Link to model</Button>
+      {saved && <span role="status" className="text-xs">{saved}</span>}
+    </>
+  )
+  const models = ctx.overview.models.filter((m) => m.id !== model.id && m.site === model.site && m.kind === model.kind)
+  const destination = models.find((m) => m.id === target)
+  const choice = destination?.classes.find((c) => c.id === label)
+
+  async function link() {
+    if (!destination || !choice) return
+    if (await ctx.act({ action: "link", source: model.id, model: destination.id, class: choice.id, ids })) {
+      setSaved(`Linked ${ids.length} to ${destination.name} as ${choice.name}.`)
+      setOpen(false)
+    }
+  }
+
+  return (
+    <div className="flex basis-full flex-wrap items-center gap-2 border-t pt-2 text-sm">
+      {models.length === 0 ? (
+        <span>Create another {kinds[model.kind].one} model at this site to share these photos.</span>
+      ) : (
+        <>
+          <span className="basis-full text-xs text-muted-foreground">Keep these photos here and label them in another model of the same type at this site.</span>
+          <select className="h-8 max-w-full rounded-lg border bg-background px-2" aria-label="Destination model"
+            value={target} onChange={(event) => { setTarget(event.target.value); setLabel("") }}>
+            <option value="">Choose model</option>
+            {models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+          <select className="h-8 max-w-full rounded-lg border bg-background px-2" aria-label="Destination label"
+            disabled={!destination} value={label} onChange={(event) => setLabel(event.target.value)}>
+            <option value="">Choose label</option>
+            {destination?.classes.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          <Button size="sm" disabled={!choice || ctx.busy} onClick={() => void link()}>Link photos</Button>
+        </>
+      )}
+      <Button size="sm" variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+    </div>
+  )
+}
+
+function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: TrainingContext; onReviewMistakes: () => void }) {
+  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null)
+  const [removing, setRemoving] = useState<string | null>(null)
+  const { overview } = ctx
+  const version = activeVersion(model)
+  const blocked = blockers(model, overview)
+  const training = overview.training === model.id || ctx.pending === "train"
+  const stale = version && version.encoder !== overview.encoder
+  const changed = changedSinceTraining(model) || model.pendingTraining
+
+  function trainingStatus() {
+    if (model.trainFailed) return "Automatic training failed. Try training manually."
+    if (blocked.length) return `Waiting for ${blocked.map((c) => c.name).join(", ")}.`
+    if (training) return "Checking your photos."
+    if (model.autoTrain && model.pendingTraining && model.mode !== "off") return "Training will start shortly."
+    if (stale) return "The image model changed, so this model is paused. Train again to resume it."
+    if (version && changed) return "You have changed photos since the last training."
+    return version ? "Up to date with your photos." : "Takes a few seconds and runs on this Keystone."
+  }
+
   async function rename(event: FormEvent) {
     event.preventDefault()
     if (editing && await ctx.act({ action: "renameClass", model: model.id, class: editing.id, name: editing.name })) setEditing(null)
@@ -202,7 +277,7 @@ function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: Train
                       <Button size="xs" variant="destructive" disabled={ctx.busy}
                         onClick={async () => {
                           if (await ctx.act({ action: "deleteClass", model: model.id, class: c.id, confirm: true })) setRemoving(null)
-                        }}>Remove and retrain later</Button>
+                        }}>Remove label</Button>
                       <Button size="xs" variant="ghost" onClick={() => setRemoving(null)}>Keep</Button>
                     </span>
                   ) : (
@@ -218,30 +293,21 @@ function TrainPanel({ model, ctx, onReviewMistakes }: { model: Model; ctx: Train
             )
           })}
         </ul>
-        {adding ? (
-          <form onSubmit={(event) => void add(event)} className="mt-3 flex gap-1.5">
-            <Input aria-label="New name" autoFocus maxLength={60} value={name} onChange={(event) => setName(event.target.value)} />
-            <Button type="submit" size="sm" disabled={ctx.busy || !name.trim()}>Add</Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button>
-          </form>
-        ) : model.classes.length <= overview.maxClasses && (
-          <Button size="sm" variant="ghost" className="mt-2 -ml-2" onClick={() => setAdding(true)}>Add a name</Button>
-        )}
       </section>
       <section aria-label="Training" className="border-t pt-4">
+        <label className="mb-1 flex items-center justify-between gap-2 text-sm font-medium">
+          Train automatically
+          <Switch checked={model.autoTrain} disabled={ctx.busy}
+            onCheckedChange={(enabled) => void ctx.act({ action: "autoTrain", model: model.id, enabled })} />
+        </label>
+        <p className="mb-3 text-xs text-muted-foreground">Uses your confirmed labels after you pause. Training pauses in Off mode.</p>
         <Button className="w-full" variant={version && !changed && !stale ? "outline" : "default"}
           disabled={ctx.busy || training || blocked.length > 0}
           onClick={() => void ctx.act({ action: "train", model: model.id }, "train")}>
           {training ? "Training…" : version ? "Train again" : "Train"}
         </Button>
         <p className="mt-2 text-xs text-muted-foreground">
-          {blocked.length > 0
-            ? `Waiting for ${blocked.map((c) => c.name).join(", ")}.`
-            : stale
-              ? "The image model changed, so this model is paused. Train again to resume it."
-              : changed
-                ? "You have changed photos since the last training."
-                : version ? "Up to date with your photos." : "Takes a few seconds and runs on this Keystone."}
+          {trainingStatus()}
         </p>
       </section>
       {version && (
@@ -270,7 +336,9 @@ export function TrainingModel({ model, ctx, view: asked = "new" }: { model: Mode
   }
   const { act, setError, token } = ctx
   const order = model.version ? sort : "recent"
-  const queue = usePhotos(token, `model=${model.id}&view=${view}&sort=${order}`, setError)
+  const [displayedVersion, setDisplayedVersion] = useState(model.version)
+  const queue = usePhotos(token, `model=${model.id}&view=${view}&sort=${order}`, setError, displayedVersion ?? "")
+  if (!queue.selected.size && displayedVersion !== model.version) setDisplayedVersion(model.version)
   const { selected, remove, reload } = queue
   const names = new Map(model.classes.map((c) => [c.id, c.name]))
   const viewed = model.classes.find((c) => c.id === view)
@@ -388,7 +456,10 @@ export function TrainingModel({ model, ctx, view: asked = "new" }: { model: Mode
             )}
           </div>
         </div>
-        <ModeSwitch model={model} ctx={ctx} />
+        <div className="flex max-w-full flex-wrap items-start justify-end gap-3">
+          <AddLabel model={model} ctx={ctx} />
+          <ModeSwitch model={model} ctx={ctx} />
+        </div>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_17rem]">
@@ -460,6 +531,8 @@ export function TrainingModel({ model, ctx, view: asked = "new" }: { model: Mode
             {view === "new"
               ? <Button size="sm" variant="ghost" disabled={ctx.busy} onClick={() => void label([...selected], "skip", "skipped")}>Skip</Button>
               : <Button size="sm" variant="ghost" disabled={ctx.busy} onClick={() => void label([...selected], null, "")}>Back to review</Button>}
+            <AddLabel model={model} ctx={ctx} />
+            <LinkPhotos model={model} ctx={ctx} ids={[...selected]} />
           </SelectionBar>
         </div>
         <div className={cn(!panel && "max-lg:hidden")}>

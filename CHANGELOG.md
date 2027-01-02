@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.30
+
+2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.30)
+
+Gallery updates stay saved even when a pending face check fails. <!-- refs: dc69e35 -->
+
+### Fixes
+
+- Report a sanitized error and keep pending faces available for another check without asking you to repeat a successful save. [`dc69e35`](https://github.com/seeARMS/keystone/commit/dc69e35a9d8596863231e42bbb641d34a75a99ec)
+
 ## 0.1.29
 
 2027-01-02 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.29)

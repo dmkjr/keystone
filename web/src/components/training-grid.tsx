@@ -246,7 +246,7 @@ export function SelectionBar({ queue, children, similar = true }: { queue: Photo
   const count = queue.selected.size
   if (!count) return null
   return (
-    <div role="region" aria-label="Selected photos" className="sticky bottom-3 z-30 mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-border-strong bg-popover p-2.5 shadow-lg">
+    <div role="region" aria-label="Selected photos" className="sticky bottom-3 z-30 mt-4 flex max-h-[65svh] flex-wrap overflow-y-auto items-center gap-2 rounded-xl border border-border-strong bg-popover p-2.5 shadow-lg">
       <span className="px-1 text-sm font-medium tabular" aria-live="polite">{count} selected</span>
       {children}
       <span className="ml-auto flex gap-1">
@@ -265,7 +265,7 @@ export function Tabs({ label, value, href, tabs }: {
   tabs: { id: string; label: string; count?: number }[]
 }) {
   return (
-    <nav aria-label={label} className="flex gap-1 overflow-x-auto border-b">
+    <nav aria-label={label} className="flex flex-wrap gap-1 border-b">
       {tabs.map((tab) => (
         <a
           key={tab.id}

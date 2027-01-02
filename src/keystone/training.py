@@ -429,21 +429,37 @@ class Trainer:
 
     # -- training ------------------------------------------------------------------
 
-    async def train(self, model: str) -> None:
+    async def train_pending(self) -> None:
+        """Coalesce edits across clients and restarts. Only confirmed labels enter the training set."""
+        due = await asyncio.to_thread(self.store.due_models, time.time_ns() - 15_000_000_000)
+        for model, pending in due:
+            if self._train_lock.locked():
+                return
+            try:
+                await self.train(model, automatic=pending)
+            except Exception as exc:  # An unavailable embedder must not stop training for other models.
+                if self._train_lock.locked():
+                    return
+                LOG.warning("Automatic training failed (%s)", type(exc).__name__)
+                await asyncio.to_thread(self.store.finish_pending, model, pending, failed=True)
+
+    async def train(self, model: str, *, automatic: int | None = None) -> None:
         _row, _classes, samples = await asyncio.to_thread(self.store.training_set, model)
         stale = [s["id"] for s in samples if s["encoder"] != self.encoder]
         for start in range(0, len(stale), 32):
             photos = await asyncio.to_thread(self.store.photos, stale[start:start + 32])
             vectors = {i: (await self.embedder.embed_image_crops(p, [(0.0, 0.0, 1.0, 1.0)]))[0] for i, p in photos.items()}
             await asyncio.to_thread(self.store.update_vectors, self.encoder, vectors)
-        await asyncio.to_thread(self._train, model)
+        await asyncio.to_thread(self._train, model, automatic)
 
-    def _train(self, model: str) -> None:
+    def _train(self, model: str, automatic: int | None = None) -> None:
         if not self._train_lock.acquire(blocking=False):
             raise ValueError("Another model is training. Try again in a moment")
         self.training = model
         try:
-            _row, classes, samples = self.store.training_set(model)
+            row, classes, samples = self.store.training_set(model)
+            if automatic is not None and (row["pending"] != automatic or not row["auto_train"] or row["mode"] == "off"):
+                return
             samples = [s for s in samples if s["encoder"] == self.encoder]
             used, short = [], []
             for c in classes:
@@ -454,6 +470,9 @@ class Trainer:
                 elif rows or not c["other"]:
                     short.append(c["name"])
             if short or len(used) < MIN_CLASS_SHARE:
+                if automatic is not None:
+                    self.store.finish_pending(model, automatic, failed=False)
+                    return
                 missing = ", ".join(short) or "Something else"
                 raise ValueError(
                     f"Needs more photos: {missing}. Each needs {MIN_PHOTOS}, from at least {MIN_MOMENTS} separate visits"
@@ -470,7 +489,9 @@ class Trainer:
                 for i in np.argsort(-confidence) if best[i] != labels[i] and confidence[i] >= 0.5
             ][:24]
             classifier = fit(vectors, labels, groups, ids)
-            self.store.save_version(model, self.encoder, classifier.dumps(), result)
+            self.store.save_version(
+                model, self.encoder, classifier.dumps(), result, pending=row["pending"], automatic=automatic is not None,
+            )
             self._score_waiting(model, classifier)
             self.reload()
             LOG.info("Trained model %s on %d photos", model, len(samples))

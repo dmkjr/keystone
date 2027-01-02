@@ -209,6 +209,45 @@ async def test_training_explains_what_is_missing(trainer):
     assert trainer.training is None
 
 
+async def test_automatic_training_uses_confirmed_edits_and_keeps_live_settings(trainer, monkeypatch):
+    store = trainer.store
+    key, names = model(trainer)
+    now = 1_000_000_000_000
+    monkeypatch.setattr("keystone.training.time.time_ns", lambda: now)
+    store.label(key, add(trainer, "truck", 8), names["Pool truck"])
+    now += 20_000_000_000
+    await trainer.train_pending()
+    assert store.overview()["models"][0]["version"] is None
+    store.label(key, add(trainer, "street", 8), names["Something else"])
+    waiting = add(trainer, "truck", 1)
+    await trainer.train_pending()
+    assert not store.overview()["models"][0]["versions"]
+    now += 20_000_000_000
+    await trainer.train_pending()
+    first = store.overview()["models"][0]
+    assert first["version"] and first["mode"] == "trial" and not first["pendingTraining"]
+    assert store.candidates(key, "new")[0]["guess"] == names["Pool truck"]
+    store.set_mode(key, "live")
+    store.set_threshold(key, 0.91)
+    store.set_auto_train(key, False)
+    store.label(key, waiting, names["Pool truck"])
+    now += 20_000_000_000
+    await trainer.train_pending()
+    assert store.overview()["models"][0]["version"] == first["version"]
+    store.set_auto_train(key, True)
+    store.set_mode(key, "off")
+    now += 20_000_000_000
+    await trainer.train_pending()
+    assert store.overview()["models"][0]["version"] == first["version"]
+    store.set_mode(key, "live")
+    await trainer.train_pending()
+    second = store.overview()["models"][0]
+    assert second["threshold"] == 0.91 and second["mode"] == "live"
+    assert second["version"] != first["version"] and second["waiting"] == 0
+    store.label(key, add(trainer, "van", 1), "skip")
+    assert not store.overview()["models"][0]["pendingTraining"]
+
+
 async def test_changed_encoder_pauses_the_model_until_retrained(trainer):
     key, _ = await trained(trainer)
     trainer.embedder.cache_id = "clip-other"
@@ -505,6 +544,25 @@ async def test_teaching_roundtrip(trainer, config):
         await change(400, action="train", model=key)
         trucks, rest = add(trainer, "truck", 8), add(trainer, "street", 8)
         await change(action="label", model=key, ids=trucks, **{"class": pool})
+        target, _ = model(trainer, ["Parcel"])
+        updated = await change(action="addClass", model=target, name="USPS")
+        destination = next(m for m in updated["models"] if m["id"] == target)
+        mail = destination["classes"][1]["id"]
+        await change(400, action="addClass", model=target, name="usps")
+        link = {"action": "link", "source": key, "model": target, "class": mail, "ids": trucks}
+        await change(**link)
+        await change(**link)
+        await change(400, **(link | {"ids": [rest[0], trucks[0]], "class": destination["classes"][0]["id"]}))
+        assert len(trainer.store.candidates(target, mail)) == len(trucks)
+        assert len(trainer.store.candidates(target, "new")) == len(rest)
+        assert len(trainer.store.candidates(key, pool)) == len(trucks)
+        for source in (target, None, trainer.store.create_model("Pets", "animal", ["Dog"], ""), model(trainer, site="elsewhere")[0]):
+            await change(400, **(link | {"source": source, "ids": rest}))
+            if source and source != target:
+                trainer.store.delete_model(source)
+        state = await change(action="autoTrain", model=target, enabled=False)
+        assert not next(m for m in state["models"] if m["id"] == target)["autoTrain"]
+        await change(action="delete", model=target, confirm=True)
         await change(action="label", model=key, ids=rest, **{"class": other})
         state = await change(action="train", model=key)
         found = state["models"][0]

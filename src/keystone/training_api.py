@@ -131,6 +131,8 @@ def register_training_routes(
         "renameClass": lambda d: store.rename_class(d["model"], d["class"], d["name"]),
         "deleteClass": lambda d: confirmed(d, lambda: store.delete_class(d["model"], d["class"])),
         "label": lambda d: store.label(d["model"], _ids(d["ids"]), d["class"]),
+        "link": lambda d: store.label(d["model"], _ids(d["ids"]), d["class"], source=d["source"] or ""),
+        "autoTrain": lambda d: store.set_auto_train(d["model"], d["enabled"]),
         "mode": lambda d: store.set_mode(d["model"], d["mode"]),
         "threshold": lambda d: store.set_threshold(d["model"], d["threshold"]),
         "version": lambda d: trainer.use_version(d["model"], d["version"]),
@@ -178,10 +180,19 @@ def register_training_routes(
                     LOG.warning("Training retention unavailable (%s)", type(exc).__name__)
                 await asyncio.sleep(3600)
 
-        task = asyncio.create_task(prune())
+        async def retrain() -> None:
+            while True:
+                await asyncio.sleep(5)
+                try:
+                    await trainer.train_pending()
+                except (OSError, sqlite3.Error) as exc:
+                    LOG.warning("Training queue unavailable (%s)", type(exc).__name__)
+
+        tasks = [asyncio.create_task(prune()), asyncio.create_task(retrain())]
         yield
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     app.cleanup_ctx.append(upkeep)
     app.router.add_get("/api/training", guarded(get_overview))

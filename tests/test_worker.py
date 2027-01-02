@@ -613,6 +613,112 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
     assert kwargs["vehicles"] == ["14T734 (vehicle identified by UniFi Protect license plate)"]
 
 
+@pytest.mark.parametrize(
+    ("max_frames", "copied", "thumbnails", "expected"),
+    [
+        # Single sighting with two late key moments anchors to the sighting for 1..3 frames.
+        (1, True, [(1, 1000, 0.9)], [1.0]),
+        (2, True, [(1, 1000, 0.9)], [1.0, 2.0]),
+        (3, True, [(1, 1000, 0.9)], [0.2, 1.0, 2.2]),
+        # Without ROI suppression, multiple key moments keep their existing selection.
+        (1, False, [(1, 1000, 0.9)], [11.0]),
+        (2, False, [(1, 1000, 0.9)], [8.0, 11.0]),
+        # Single-frame captions pick the strongest retained sighting when all key moments drifted.
+        (1, True, [(1, 1000, 0.6), (2, 3000, 0.9)], [3.0]),
+        # A key moment within the 2 s drift limit of a retained sighting is kept.
+        (1, True, [(1, 7000, 0.9)], [8.0]),
+        (1, True, [(1, 10_000, 0.9)], [11.0]),
+        # A nearby key can guide one frame, but multi-frame fallback must include a sighting.
+        (1, True, [(1, 6100, 0.9)], [8.0]),
+        (2, True, [(1, 6100, 0.9)], [6.1, 7.1]),
+        (3, True, [(1, 6100, 0.9)], [5.1, 6.1, 7.1]),
+        (3, True, [(1, 6000, 0.8), (2, 6100, 0.9)], [5.1, 6.1, 7.1]),
+        # Keep exact sighting times even inside the decode margin.
+        (2, True, [(1, 100, 0.9)], [0.1, 1.2]),
+        (2, True, [(1, 11_900, 0.9)], [10.8, 11.9]),
+        # A short burst (< 250 ms) that produces no sampled frames still anchors near the sightings.
+        (3, True, [(1, 1000, 0.8), (2, 1100, 0.9)], [0.2, 1.1, 2.2]),
+        # A burst at or above the 250 ms gap keeps multi-frame detection sampling.
+        (3, True, [(1, 1000, 0.8), (2, 1250, 0.9)], [1.0, 1.25]),
+    ],
+)
+async def test_caption_anchors_after_roi_suppression_with_multiple_key_moments(
+    worker, long_recognize_event, max_frames, copied, thumbnails, expected,
+):
+    worker.config.vision.max_frames = max_frames
+    worker.config.caption_window_ms = 15_000
+    body = long_recognize_event
+    body["end"] = EXPORT_START + 12_000
+    body["reqUrl"] = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={body['end']}&format=ubv"
+    body["keyMoments"] = [EXPORT_START + 8000, EXPORT_START + 11_000]
+    body["thumbnailMeta"] = [
+        object_meta(tracker, EXPORT_START + ms, "person", conf) for tracker, ms, conf in thumbnails
+    ]
+    body["roiMeta"] = (
+        [object_meta(tracker, EXPORT_START + 11_000, "person", conf) for tracker, _, conf in thumbnails]
+        if copied
+        else []
+    )
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == expected
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["keyMomentsTags"][0]["keyMomentMs"] == EXPORT_START + 8000
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (tracker, EXPORT_START + ms) for tracker, ms, _ in thumbnails
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key_moment", "thumbnails", "rois", "max_frames", "offsets"),
+    [
+        # AI Port: roiMeta repeats the thumbnail boxes at the key moment, after the people have left.
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 1, [9.0]),
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300)], 3, [4.0, 9.0]),
+        # A track without a thumbnail has the same wrong time at that key moment.
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 200), (3, 28_000, 400)], 1, [9.0]),
+        # Away from a key moment, a repeated box does not drop other detections at that time.
+        (
+            4000,
+            [(1, 4000, 200, 0.8, "vehicle")],
+            [(1, 18_000, 200, 0.8, "vehicle"), (2, 18_000, 400, 0.7, "person")],
+            3,
+            [4.0, 18.0],
+        ),
+        # At a key moment, a repeated box does not mask another known track whose box or confidence changed.
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 500)], 1, [28.0]),
+        (28_000, [(1, 4000, 200), (2, 9000, 300)], [(1, 28_000, 200), (2, 28_000, 300, 0.9)], 1, [28.0]),
+        # A box or confidence of its own, or the thumbnail's own time, means a real detection.
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 500)], 1, [28.0]),
+        (28_000, [(1, 9000, 200)], [(1, 28_000, 200, 0.9)], 1, [28.0]),
+        (28_000, [(1, 28_000, 200)], [(1, 28_000, 200)], 1, [28.0]),
+        (28_000, [], [(1, 28_000, 200)], 1, [28.0]),
+    ],
+)
+async def test_caption_ignores_thumbnail_boxes_repeated_at_the_key_moment(
+    worker, long_recognize_event, key_moment, thumbnails, rois, max_frames, offsets,
+):
+    def meta(tracker, ms, x, confidence=None, kind="person"):
+        item = object_meta(tracker, EXPORT_START + ms, kind, confidence or 0.5 + tracker / 10)
+        item["roi"]["coord"] = [x, 100, 300, 400]
+        return item
+
+    worker.config.vision.max_frames = max_frames
+    worker.config.caption_window_ms = 30_000
+    body = long_recognize_event
+    body["keyMoments"] = [EXPORT_START + key_moment]
+    body["thumbnailMeta"] = [meta(*item) for item in thumbnails]
+    body["roiMeta"] = [meta(*item) for item in rois]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "blue").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == offsets
+
+
 @pytest.mark.parametrize("max_frames", [1, 3])
 async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(
     worker, long_recognize_event, max_frames,

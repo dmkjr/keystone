@@ -126,7 +126,7 @@ def register_training_routes(
         "version": lambda d: trainer.use_version(d["model"], d["version"]),
         "nameFaces": lambda d: trainer.name_faces(d["name"], _ids(d["ids"])),
         "dismissFaces": lambda d: store.dismiss(_ids(d["ids"]), kind="face"),
-        "auto": store.set_auto,
+        "auto": trainer.set_auto,
         "keepLearned": lambda d: trainer.keep_learned(_ids(d["ids"])),
         "undoLearned": lambda d: trainer.undo_learned(_ids(d["ids"])),
         "notPerson": lambda d: trainer.not_person(d["person"], d["event"]),

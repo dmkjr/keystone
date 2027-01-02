@@ -177,6 +177,28 @@ class TrainingStore:
                 [m | {"site": site, "camera": camera, "event": event, "now": now} for m in matches],
             )
 
+    def accept_faces(self, matches: list[dict[str, Any]]) -> None:
+        """Publish newly sure matches and retire only still-pending local faces in the same transaction."""
+        now = int(time.time())
+        with self.transaction() as db:
+            for match in matches:
+                params = match | {"now": now}
+                pending = db.execute(
+                    "UPDATE samples SET dismissed=1 WHERE id=:id AND kind='face' AND site='' AND dismissed=0 "
+                    "AND NOT EXISTS (SELECT 1 FROM corrections WHERE event=samples.event AND person=:name)",
+                    params,
+                )
+                if pending.rowcount:
+                    # Give upgraded matches a new feed id while preserving prior frame evidence.
+                    db.execute(
+                        "INSERT OR REPLACE INTO matches(site,camera,event,name,similarity,margin,frames,captured,"
+                        "created,sure,encoder,vector) SELECT s.site,s.camera,s.event,:name,:score,:margin,"
+                        "COALESCE(m.frames,1),s.captured,:now,:sure,s.encoder,s.vector FROM samples s "
+                        "LEFT JOIN matches m ON m.site=s.site AND m.event=s.event AND m.name=:name "
+                        "WHERE s.id=:id AND (m.id IS NULL OR m.sure<:sure OR (m.sure=:sure AND m.similarity<:score))",
+                        params,
+                    )
+
     def matches(self, after: int, limit: int) -> list[dict[str, Any]]:
         with self.transaction() as db:
             return [dict(r) for r in db.execute(

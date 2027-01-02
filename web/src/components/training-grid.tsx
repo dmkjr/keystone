@@ -7,7 +7,7 @@ import { fmtShortDateTime } from "@/lib/format"
 import { rangeOf, trainingRequest, type Photo, type PhotoPage } from "@/lib/training"
 
 /** One review queue: loads pages, tracks the selection and drops photos once they are dealt with. */
-export function usePhotos(token: string, query: string, onError: (message: string) => void) {
+export function usePhotos(token: string, query: string, onError: (message: string) => void, refreshKey = "") {
   const [state, setState] = useState<{ query: string; photos: Photo[]; total: number } | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [like, setLike] = useState<string[]>([])
@@ -46,7 +46,7 @@ export function usePhotos(token: string, query: string, onError: (message: strin
       void load(0, [])
     }, 0)
     return () => clearTimeout(first)
-  }, [load])
+  }, [load, refreshKey])
 
   // Hide the previous queue while another one loads.
   const photos = state?.query === query ? state.photos : null

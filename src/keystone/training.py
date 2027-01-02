@@ -334,6 +334,7 @@ class Trainer:
         for face in faces:
             if face.match is not None:
                 seen.setdefault(face.match.name, []).append(face)
+        learned = False
         for name, looks in seen.items():
             frames = {f.frame_ts for f in looks}
             # One frame can be a fluke, and one person can't be twice in the same frame.
@@ -362,9 +363,13 @@ class Trainer:
                 captured=face.frame_ts or int(time.time() * 1000), sure=chance, score=scores[0].score,
                 encoder=gallery.analyzer.model_id, vector=face.embedding,
             ))
+            learned = True
             LOG.info("Learned a new photo of a known person")
             limit = min(_MAX_LEARNED, len(gallery.confirmed[name].templates))
             self._drop_learned(self.store.learned(person=name)[limit:])
+
+        if learned:
+            self.recheck_faces()
 
     def _drop_learned(self, rows: Sequence[Any]) -> list[bytes]:
         """Delete learned photos and return them. One already gone comes back empty."""
@@ -595,6 +600,41 @@ class Trainer:
             })
         return found
 
+    def set_auto(self, changes: dict[str, Any]) -> None:
+        if self.faces is None or not self.faces.ready:
+            self.store.set_auto(changes)
+            return
+        with self.faces.gallery.lock:
+            self.store.set_auto(changes)
+            if "on" in changes or "sure" in changes:
+                self.recheck_faces()
+
+    def recheck_faces(self) -> None:
+        """Apply live naming rules to saved embeddings without promoting guesses to references."""
+        if self.faces is None or not self.faces.ready:
+            return
+        gallery = self.faces.gallery
+        cfg = self.config.faces
+        with gallery.lock:
+            auto = self.store.auto()
+            if not auto["on"] or not gallery.people:
+                return
+            accepted = []
+            for row in self.store.faces(vectors=True):
+                if row["encoder"] != gallery.analyzer.model_id:
+                    continue
+                scores = gallery.score(unpack(row["vector"]))
+                margin = accepted_margin(scores, min_similarity=cfg.min_similarity, min_margin=cfg.min_margin)
+                if margin is None:
+                    continue
+                best = scores[0]
+                sure = gallery.sure(best.name, best.score, margin)
+                if sure >= auto["sure"]:
+                    accepted.append(dict(id=row["id"], name=best.name, score=round(best.score, 4),
+                                         margin=round(margin, 4), sure=round(sure, 4)))
+            if accepted:
+                self.store.accept_faces(accepted)
+
     def face_page(self, like: Sequence[str], offset: int) -> dict[str, Any]:
         rows = self.store.faces(vectors=bool(like))
         if like:
@@ -658,6 +698,8 @@ class Trainer:
         kept, refused = self._write_references(name, {r["id"]: r["photo"] for r in rows}, CAMERA_REFERENCE)
         self.store.delete_samples(kept)  # The gallery now holds the only copy.
         self.store.dismiss(refused, kind="face")
+        if kept:
+            self.recheck_faces()
         return {"added": len(kept), "refused": len(refused)}
 
     def learned_page(self, offset: int) -> dict[str, Any]:
@@ -689,6 +731,7 @@ class Trainer:
                     path.rename(path.with_name(CAMERA_REFERENCE + row["file"].removeprefix(LEARNED_REFERENCE)))
             gallery.sync()
         self.store.forget_learned(files)
+        self.recheck_faces()
 
     def undo_learned(self, files: Sequence[str]) -> dict[str, Any]:
         """These photos show someone else: take them back, and offer the faces for naming again.
@@ -733,6 +776,7 @@ class Trainer:
         kept, _refused = self._write_references(name, {uuid4().hex: photo}, "trained-")
         if not kept:
             raise ValueError("No single clear face found. Use a sharp photo of one person")
+        self.recheck_faces()
         return f"trained-{kept[0]}.jpg"
 
     def merge_people(self, source: Any, target: Any) -> None:
@@ -757,6 +801,7 @@ class Trainer:
             gallery.sync()
         self.store.rename_matches(old.name, new.name)
         self._load_corrections()
+        self.recheck_faces()
 
     def delete_person_photo(self, name: Any, file: Any) -> None:
         gallery = self._gallery()

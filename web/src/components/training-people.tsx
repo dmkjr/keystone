@@ -249,8 +249,10 @@ export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingC
   const [name, setName] = useState("")
   const [note, setNote] = useState<string | null>(null)
   const { overview, act } = ctx
-  const queue = usePhotos(ctx.token, "", ctx.setError)
   const { people, ready } = overview.people
+  // Training can resolve unselected faces anywhere in the queue and change the remaining guesses.
+  const refreshKey = JSON.stringify([known, learned, ready, overview.auto.on, overview.auto.sure, people])
+  const queue = usePhotos(ctx.token, "", ctx.setError, refreshKey)
 
   async function save(target: string, ids: string[]) {
     const done = await act({ action: "nameFaces", name: target, ids })
@@ -260,7 +262,7 @@ export function TrainingPeople({ ctx, known, learned, person }: { ctx: TrainingC
       `${added} ${added === 1 ? "photo" : "photos"} added to ${target}.` +
       (refused ? ` ${refused} ${refused === 1 ? "was" : "were"} not clear enough to learn from and ${refused === 1 ? "was" : "were"} set aside.` : ""),
     )
-    queue.remove(ids)
+    if (!added) queue.remove(ids)
     return true
   }
   const guesses = byGuess(queue.photos ?? [], queue.selected, (photo) => faceGuess(photo)?.name)

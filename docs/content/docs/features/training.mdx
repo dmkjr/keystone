@@ -58,6 +58,8 @@ With [face recognition](/docs/features/face-recognition/) on, **People** shows c
 
 Keystone accepts a name by itself when it is sure enough. Choose how sure under **People → Name people automatically**. The default is 80%. Faces it is less sure about wait under **Faces to name**.
 
+When automatic naming is on, Keystone rechecks all waiting faces at startup, when the gallery gains photos, when you merge people, and when you change the naming threshold. Clear matches leave **Faces to name** and are recorded on their original events. These matches do not become training photos. Unknown faces and close calls stay for review.
+
 - **The percentage is a chance, not a raw match score.** Keystone works it out by comparing your confirmed photos with each other. It starts cautious, and becomes more accurate as you add people and correct mistakes. Expect it to be less reliable for strangers who look like someone you know.
 - **Each person needs 3 confirmed photos first.** Until then, you decide.
 - **Keep learning** adds a new look of someone when Keystone is at least 95% sure, in more than one frame. It adds at most one photo an hour per person, keeps up to 20, and never keeps more than you confirmed yourself. Only confirmed photos decide what it learns, so one mistake does not lead to the next.

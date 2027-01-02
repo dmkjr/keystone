@@ -511,6 +511,7 @@ class KeystoneRuntime:
                 self.trainer = Trainer(self.config, self.embedder, self.faces)
                 try:
                     await asyncio.to_thread(self.trainer.reload)
+                    await asyncio.to_thread(self.trainer.recheck_faces)
                 except Exception as exc:
                     LOG.warning("Trained models unavailable (%s)", type(exc).__name__)
             self.worker = WorkerService(

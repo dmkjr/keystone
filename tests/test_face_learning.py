@@ -135,6 +135,11 @@ async def test_too_few_confirmed_photos_means_a_person_decides(household):
     await visit(trainer, "sam", 2, 9)
     assert trainer.store.matches(0, 10)[0]["sure"] == 0
     assert learned_files(root, "Sam") == [] and len(trainer.store.faces()) == 1
+    cursor = trainer.store.last_match()
+    trainer.upload_face("Sam", shot(2, 0))
+    [upgraded] = trainer.store.matches(cursor, 10)
+    assert upgraded["sure"] >= 0.8 and upgraded["frames"] == 2
+    assert trainer.store.faces() == []
 
 
 async def test_off_keeps_every_face_for_naming(household):
@@ -160,6 +165,8 @@ async def test_undo_takes_the_photo_back_and_remembers(household):
     assert not gallery.score(look(1, 2))[0].refused  # Alex is still recognized.
     trainer.reload()
     assert gallery.score(look(1, 9))[0].refused
+    trainer.recheck_faces()
+    assert len(trainer.store.faces()) == 1 and not trainer.store.matches(0, 10)
 
 
 async def test_a_ruled_out_face_waits_for_a_person_instead_of_going_to_the_next_best(household):
@@ -252,3 +259,43 @@ async def test_undoing_two_people_from_one_event_offers_both_faces_again(househo
     trainer.undo_learned([second["id"]])
     assert learned_files(root) == [] and learned_files(root, "Sam") == []
     assert len(trainer.store.faces()) == 2
+
+
+async def test_confirming_faces_revisits_older_events_without_teaching_from_guesses(household):
+    trainer, gallery, root = household
+    await visit(trainer, "older", 3, 8)
+    await visit(trainer, "unknown", 4, 7)
+    await visit(trainer, "training", 3, 9)
+    trainer.upload_face("Pat", shot(3, 1))
+    trainer.upload_face("Pat", shot(3, 2))
+    assert trainer.face_page([], 0)["total"] == 3
+    by_event = {r["event"]: r["id"] for r in trainer.store.sample_rows([r["id"] for r in trainer.store.faces()])}
+    trainer.name_faces("Pat", [by_event["training"]])
+    [remaining] = trainer.face_page([], 0)["photos"]
+    assert remaining["id"] == by_event["unknown"]
+    [match] = trainer.store.matches(0, 10)
+    assert (match["event"], match["name"], match["frames"]) == ("older", "Pat", 1)
+    assert match["sure"] >= 0.8
+    assert len(gallery.confirmed["Pat"].templates) == 3 and not learned_files(root, "Pat")
+
+
+def test_recheck_respects_settings_and_only_resolves_eligible_local_samples(household):
+    trainer, _gallery, _root = household
+    trainer.set_auto({"on": False})
+    vector = look(1, 9, 0.59)
+    base = dict(site="", camera="cam", tracker=0, kind="face", captured=123, encoder="faces",
+                vector=vector, photo=shot(1, 9))
+    eligible, stale, foreign, dismissed = trainer.store.add_samples([
+        dict(base, event="eligible"), dict(base, event="stale", encoder="old"),
+        dict(base, event="foreign", site="other"), dict(base, event="dismissed"),
+    ])
+    trainer.store.dismiss([dismissed], kind="face")
+    trainer.recheck_faces()
+    assert {r["id"] for r in trainer.store.faces()} == {eligible, stale}
+    trainer.set_auto({"on": True, "sure": 0.99})
+    assert not trainer.store.matches(0, 10)
+    trainer.set_auto({"sure": 0.5})
+    [found] = trainer.store.matches(0, 10)
+    assert found["event"] == "eligible" and 0.5 <= found["sure"] < 0.99
+    assert [r["id"] for r in trainer.store.faces()] == [stale]
+    assert not trainer.store.sample_rows([foreign])[0]["dismissed"]
